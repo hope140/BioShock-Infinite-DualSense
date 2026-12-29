@@ -1,0 +1,652 @@
+#include "bsi_version.h"
+#include "common/config.h"
+#include "common/event_queue.h"
+#include "common/feedback_engine.h"
+#include "common/logger.h"
+#include "common/telemetry.h"
+#include "game/game_hooks.h"
+#include "game/feedback_state.h"
+#include "game/immersion.h"
+#include "transport/game_audio_capture.h"
+#include "game/watchdog_session.h"
+#include "transport/dualsense_audio_haptics.h"
+#include "transport/controller_io.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+namespace {
+
+HMODULE g_selfModule = nullptr;
+HANDLE g_workerThread = nullptr;
+std::atomic<bool> g_stopRequested{false};
+struct FileStamp {
+    bool valid = false;
+    FILETIME writeTime{};
+    DWORD sizeLow = 0;
+    DWORD sizeHigh = 0;
+
+    bool operator==(const FileStamp& o) const {
+        return valid == o.valid &&
+               writeTime.dwLowDateTime == o.writeTime.dwLowDateTime &&
+               writeTime.dwHighDateTime == o.writeTime.dwHighDateTime &&
+               sizeLow == o.sizeLow && sizeHigh == o.sizeHigh;
+    }
+};
+
+FileStamp QueryFileStamp(const std::wstring& path) {
+    FileStamp st{};
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
+        st.valid = true;
+        st.writeTime = fad.ftLastWriteTime;
+        st.sizeLow = fad.nFileSizeLow;
+        st.sizeHigh = fad.nFileSizeHigh;
+    }
+    return st;
+}
+
+template <size_t N>
+void CopyStr(char (&dst)[N], const std::string& src) {
+    std::memset(dst, 0, N);
+    if (!src.empty()) {
+        const size_t n = src.size() < (N - 1) ? src.size() : (N - 1);
+        std::memcpy(dst, src.data(), n);
+    }
+}
+
+DWORD RunWorker() {
+    bsi_ds::ModConfig cfg{};
+    const std::wstring cfgPath = bsi_ds::FindDefaultConfigPath(g_selfModule);
+    FileStamp lastCfgStamp = QueryFileStamp(cfgPath);
+    const bool loadedCfg = bsi_ds::LoadConfigFromFile(cfgPath, cfg);
+    if (!loadedCfg && lastCfgStamp.valid) {
+        // An existing locked/partial file must not turn an intentionally disabled mod on.
+        cfg.enabled = false;
+        lastCfgStamp = {};
+    }
+    bsi_ds::log::Init(L"bsi_dualsense.log", cfg.logLevel);
+    bsi_ds::log::Info("================================================================");
+    bsi_ds::log::Info("BSI-DualSense V" BSI_VERSION " starting (PID=%lu, cfg=%S [%s])",
+                      static_cast<unsigned long>(GetCurrentProcessId()),
+                      cfgPath.c_str(),
+                      loadedCfg ? "loaded" : (cfg.enabled ? "defaults" : "waiting for readable config"));
+
+    bsi_ds::TelemetryPublisher telemetry;
+    telemetry.Open();
+
+    uint64_t lastCfgCheckMs = GetTickCount64();
+    uint32_t configReloadCount = 0;
+
+    // If started with enabled=0, stay in 100% clean passthrough (no engine hooks installed),
+    // but keep telemetry alive and watch bsi_dualsense.ini so the user can hot-enable mid-session!
+    if (!cfg.enabled) {
+        bsi_ds::log::Info("Mod disabled via config (enabled=0). Standing by in clean passthrough (hot-enable supported).");
+        while (!g_stopRequested.load(std::memory_order_relaxed)) {
+            const uint64_t nowMs = GetTickCount64();
+            if (telemetry.IsOpen()) {
+                bsi_ds::LiveTelemetryData td{};
+                td.gamePid = GetCurrentProcessId();
+                td.configReloadCount = configReloadCount;
+                td.lastUpdateTickMs = nowMs;
+                td.modEnabled = 0;
+                telemetry.Publish(td);
+            }
+            if (nowMs - lastCfgCheckMs >= 500) {
+                lastCfgCheckMs = nowMs;
+                const FileStamp curStamp = QueryFileStamp(cfgPath);
+                if (curStamp.valid && curStamp != lastCfgStamp) {
+                    bsi_ds::ModConfig reloaded{};
+                    if (bsi_ds::LoadConfigFromFile(cfgPath, reloaded) && curStamp == QueryFileStamp(cfgPath)) {
+                        lastCfgStamp = curStamp;
+                        if (!reloaded.enabled) continue;
+                        cfg = reloaded;
+                        ++configReloadCount;
+                        bsi_ds::log::SetLevel(cfg.logLevel);
+                        bsi_ds::log::Info("Config hot-enabled (#%u) from passthrough standby! Activating Mod...",
+                                          configReloadCount);
+                        break;
+                    }
+                }
+            }
+            Sleep(120);
+        }
+        if (g_stopRequested.load(std::memory_order_relaxed) || !cfg.enabled) {
+            telemetry.Close();
+            bsi_ds::log::Shutdown();
+            return 0;
+        }
+    }
+
+    if (g_stopRequested.load() || !bsi_ds::hooks::Install(cfg)) {
+        bsi_ds::log::Error("Feedback unavailable: no critical hooks. Leaving XInput untouched.");
+        const auto stats = bsi_ds::hooks::GetStats();
+        while (telemetry.IsOpen() && !g_stopRequested.load()) {
+            bsi_ds::LiveTelemetryData td{};
+            td.gamePid = GetCurrentProcessId();
+            td.lastUpdateTickMs = GetTickCount64();
+            td.buildVerified = stats.buildVerified;
+            td.hooksFailed = stats.failedCount;
+            telemetry.Publish(td);
+            Sleep(120);
+        }
+        telemetry.Close();
+        bsi_ds::log::Shutdown();
+        return 0;
+    }
+
+    const bool detailedMeleeAtStart = cfg.enableDetailedMelee;
+    bsi_ds::WatchdogSession watchdog;
+    uint64_t nextWatchdogCheck = 0;
+    bsi_ds::ControllerIo transport(cfg, [&](bool enabled, const bsi_ds::ResetTarget& target) {
+        // Only the device thread touches the watchdog or publishes recovery targets.
+        const auto now = GetTickCount64();
+        if (enabled && now >= nextWatchdogCheck) {
+            if (!watchdog.Start(g_selfModule)) {
+                bsi_ds::log::Error("Cannot start session watchdog. Check installed components.");
+                nextWatchdogCheck = now + 30000;
+            } else {
+                nextWatchdogCheck = now + 2000;
+            }
+        }
+        if (!enabled) nextWatchdogCheck = 0;
+        if (watchdog.Child()) watchdog.Publish(enabled ? target : bsi_ds::ResetTarget{});
+    });
+    auto audioHaptics = std::make_unique<bsi_ds::DualSenseAudioHaptics>();
+    bsi_ds::DeviceBinding binding{};
+    binding.ambiguous = true;
+    audioHaptics->SetBinding(binding);
+    if (cfg.enableHaptics && cfg.usbAudioHaptics != bsi_ds::UsbAudioHapticsMode::Off) {
+        audioHaptics->Start(cfg.usbAudioHaptics);
+    }
+
+    bsi_ds::FeedbackEngine engine(cfg);
+    std::vector<bsi_ds::GameEvent> events;
+    events.reserve(bsi_ds::GameEventQueue::kCapacity + 1);
+    bsi_ds::LatencyWindow computeTimes;
+    bsi_ds::LatencySummary computeStats{};
+    uint32_t filteredEvents = 0;
+    uint32_t playerGeneration = 0;
+
+    uint64_t lastTelemetryMs = 0;
+    uint64_t lastStatsLogMs = GetTickCount64();
+
+    bsi_ds::TriggerCommand lastLeftTrig = bsi_ds::TriggerCommand::MakeOff();
+    bsi_ds::TriggerCommand lastRightTrig = bsi_ds::TriggerCommand::MakeOff();
+    bsi_ds::LightbarCommand lastLightbar{};
+    uint8_t lastEventType = 0;
+    int32_t lastHapticFreqHz = 0;
+    int32_t lastHapticIntensity = 0;
+    uint64_t lastEventTickMs = 0;
+    bool pausedByHotDisable = false;
+    uint64_t routeEpoch = 0;
+    uint64_t lastFullSyncMs = 0;
+    uint64_t seenPulseMs = 0;
+    bool audioWasActive = false;
+    bool hadInput = false;
+    using Mode = bsi_ds::immersion::Mode;
+    Mode lastMode = Mode::Silent;
+    bsi_ds::GameAudioCapture gameAudio;
+    bsi_ds::immersion::OpeningRain openingRain;
+    bool captureRequested = false;
+    uint64_t duckUntilMs = 0;
+    uint32_t menuPulses = 0, steps = 0, syncedSteps = 0, ambientUpdates = 0;
+    uint32_t stickChanges = 0, interactions = 0;
+    uint8_t lastInteraction = 0;
+    uint32_t actionCounts[static_cast<int>(bsi_ds::InteractionKind::Count)]{};
+    uint8_t bassPeak = 0, rainPeak = 0;
+    uint32_t scenePulses = 0;
+    uint64_t lastStateLog = 0;
+    const char* loggedPhase = nullptr;
+    auto loggedSource = bsi_ds::hooks::PadSource::Missing;
+    bool loggedAssigned = false;
+    bool loggedAudio = false;
+    bool loggedEnabled = false;
+    bool loggedConnected = false;
+    bool loggedReady = false;
+
+    while (!g_stopRequested.load(std::memory_order_relaxed)) {
+        uint64_t nowMs = GetTickCount64();
+        bool configForceSync = false;
+
+        // Live INI hot-reload check (every 500 ms) so GUI sliders take effect in-game immediately
+        if (nowMs - lastCfgCheckMs >= 500) {
+            lastCfgCheckMs = nowMs;
+            const FileStamp curStamp = QueryFileStamp(cfgPath);
+            if (curStamp.valid && curStamp != lastCfgStamp) {
+                bsi_ds::ModConfig reloaded{};
+                if (bsi_ds::LoadConfigFromFile(cfgPath, reloaded) && curStamp == QueryFileStamp(cfgPath)) {
+                    lastCfgStamp = curStamp;
+                    const bool prevEnabled = cfg.enabled;
+                    cfg = reloaded;
+                    ++configReloadCount;
+                    bsi_ds::log::SetLevel(cfg.logLevel);
+                    bsi_ds::hooks::SetRuntimeFlags(cfg, false);
+                    transport.UpdateConfig(cfg);
+                    engine.UpdateConfig(cfg);
+
+                    if (!cfg.enabled) {
+                        if (!pausedByHotDisable) {
+                            pausedByHotDisable = true;
+                            audioHaptics->SilenceAll();
+                            audioHaptics->Stop();
+                            lastLeftTrig = bsi_ds::TriggerCommand::MakeOff();
+                            lastRightTrig = bsi_ds::TriggerCommand::MakeOff();
+                        }
+                    } else {
+                        if (pausedByHotDisable || !prevEnabled) {
+                            pausedByHotDisable = false;
+                            engine.ResetState();
+                        }
+                        if (!cfg.enableHaptics || cfg.usbAudioHaptics == bsi_ds::UsbAudioHapticsMode::Off) {
+                            audioHaptics->SilenceAll();
+                            audioHaptics->Stop();
+                        } else {
+                            audioHaptics->Start(cfg.usbAudioHaptics);
+                            audioHaptics->UpdateMode(cfg.usbAudioHaptics);
+                        }
+                        configForceSync = true;
+                    }
+
+                    bsi_ds::log::Info("Config hot-reloaded (#%u): enabled=%d master=%.2f wep=%.2f vig=%.2f hap=%.2f maxF=%d lb=%d usbAudio=%s",
+                                      configReloadCount,
+                                      cfg.enabled ? 1 : 0,
+                                      cfg.masterIntensity,
+                                      cfg.weaponTriggerIntensity,
+                                      cfg.vigorTriggerIntensity,
+                                      cfg.hapticsIntensity,
+                                      cfg.maxTriggerForce,
+                                      cfg.lightbarBrightness,
+                                      bsi_ds::UsbAudioHapticsModeToString(cfg.usbAudioHaptics));
+                }
+            }
+        }
+
+        const auto io = transport.Snapshot();
+        auto effectiveCaps = io.caps;
+        const bool newDevice = !bsi_ds::SameInputDevice(binding, effectiveCaps.binding);
+        if (binding != effectiveCaps.binding) {
+            binding = effectiveCaps.binding;
+            if (newDevice) bsi_ds::hooks::BindInput(binding);
+            audioHaptics->SetBinding(binding);
+        }
+        nowMs = GetTickCount64();
+        bsi_ds::GameStateSnapshot snap{};
+        bool menuActive = false;
+        bsi_ds::hooks::ConsumeStateAndEvents(snap, events, nowMs, &menuActive);
+        const auto source = bsi_ds::hooks::CurrentInput(nowMs);
+        const bool assigned = bsi_ds::hooks::detail::OwnsInput(source, cfg.nativeSlotIsDualSense);
+        const bool outputAllowed = cfg.enabled && assigned;
+        const bool changedPlayer = snap.playerGeneration != playerGeneration;
+        playerGeneration = snap.playerGeneration;
+        const bool routeChanged = routeEpoch != io.epoch;
+        if (newDevice || changedPlayer || (hadInput && !outputAllowed)) {
+            audioHaptics->SilenceAll();
+            seenPulseMs = 0;
+            lastHapticIntensity = lastHapticFreqHz = 0;
+        }
+        if (hadInput && !outputAllowed) {
+            if (cfg.enabled) transport.Reset();
+            engine.ResetState();
+        }
+        hadInput = outputAllowed;
+        routeEpoch = io.epoch;
+
+        // Feed both output paths exactly the same logical actions. Status-only
+        // charge markers cannot hide a simultaneous discrete effect in telemetry.
+        const auto mode = bsi_ds::immersion::ChooseMode(snap, source, outputAllowed, menuActive, nowMs);
+        bsi_ds::immersion::Filter(events, mode, cfg);
+        filteredEvents += bsi_ds::NormalizeEventBatch(events);
+        int displayedRank = 1;
+        for (const auto& ev : events) {
+            const int rank = bsi_ds::EventRank(ev.type);
+            if (ev.type == bsi_ds::GameEventType::VanillaRumbleAmbient ||
+                (rank >= 2 && bsi_ds::HasDiscretePulse(ev.type) && !bsi_ds::IsNavigation(ev.type)))
+                duckUntilMs = nowMs + 180;
+            if (rank >= displayedRank && !bsi_ds::AmbientLevel(ev.type)) {
+                displayedRank = rank;
+                lastEventType = static_cast<uint8_t>(ev.type);
+                lastEventTickMs = ev.timestampMs ? ev.timestampMs : nowMs;
+            }
+        }
+
+        bool usbAudioActive = cfg.enabled && cfg.enableHaptics && audioHaptics->IsActive();
+        const bool suspended = !snap.inGameplay || snap.paused || snap.inMenu ||
+                               snap.inLoading || snap.inCinematic || snap.inputLocked || !snap.playerAlive;
+        const bool wantCapture = cfg.enableAudioHapticsSupplement && usbAudioActive && outputAllowed &&
+                                 (mode == Mode::Gameplay || mode == Mode::Scripted);
+        if (wantCapture != captureRequested) {
+            if (wantCapture) gameAudio.Start();
+            else gameAudio.Stop();
+            captureRequested = wantCapture;
+        }
+        const auto levels = captureRequested ? gameAudio.Read() : bsi_ds::GameAudioLevels{};
+        const float opening = openingRain.Update(snap, mode, nowMs);
+        const auto env = bsi_ds::immersion::Mix(cfg, mode, opening, levels.lowLeft, levels.lowRight,
+                                                levels.rain, nowMs < duckUntilMs);
+        const bool sceneAudio = mode == Mode::Scripted && usbAudioActive;
+        if (mode != lastMode || routeChanged || configForceSync) audioHaptics->SilenceAll();
+        lastMode = mode;
+        if (usbAudioActive && mode != Mode::Silent) {
+            // Let one-shots finish between polls. Scripted scenes and menus
+            // admit only their own layers, never simulated combat or triggers.
+            usbAudioActive = audioHaptics->SubmitEventsAndState(snap, events, cfg, nowMs,
+                                                               env.left, env.right, env.rain);
+            if (usbAudioActive) {
+                for (const auto& e : events) {
+                    if (bsi_ds::IsNavigation(e.type)) ++menuPulses;
+                    if (e.type == bsi_ds::GameEventType::MenuNavigate && e.param2 == 1) ++stickChanges;
+                    if (e.type == bsi_ds::GameEventType::Interaction &&
+                        e.intParam >= 0 && e.intParam < static_cast<int>(bsi_ds::InteractionKind::Count)) {
+                        ++interactions;
+                        ++actionCounts[e.intParam];
+                        lastInteraction = static_cast<uint8_t>(1 + e.intParam);
+                    }
+                    if (e.type == bsi_ds::GameEventType::Footstep) {
+                        ++steps;
+                        if (e.param2 == 1.0f) ++syncedSteps;
+                    }
+                    if (e.type == bsi_ds::GameEventType::VanillaRumbleAmbient) {
+                        ++ambientUpdates;
+                        if (sceneAudio) ++scenePulses;
+                    }
+                }
+                bassPeak = std::max(bassPeak, static_cast<uint8_t>(std::max(env.left, env.right) * 100.f));
+                rainPeak = std::max(rainPeak, static_cast<uint8_t>(env.rain * 100.f));
+            }
+        }
+        effectiveCaps.usesDirectAudioHaptics = usbAudioActive;
+        if (usbAudioActive) effectiveCaps.supportsHdHaptics = true;
+        const bool audioChanged = audioWasActive != usbAudioActive;
+        audioWasActive = usbAudioActive;
+        if (routeChanged) engine.OutputChanged();
+        if (outputAllowed) {
+            // Independent of changing lightbar deltas. A new route gets all persistent channels.
+            const bool fullSync = routeChanged || audioChanged || configForceSync ||
+                                  (!suspended && nowMs - lastFullSyncMs >= 4500);
+            bsi_ds::ControllerOutputFrame frame{};
+            const auto tickStart = std::chrono::steady_clock::now();
+            const bool emit = engine.Tick(snap, events, nowMs, fullSync, effectiveCaps, frame);
+            const auto elapsed = std::chrono::steady_clock::now() - tickStart;
+            if (!suspended) {
+                computeStats = computeTimes.Add(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count());
+            }
+            if (emit) {
+                if (fullSync) lastFullSyncMs = nowMs;
+                if (io.Connected() || frame.resetToUserProfile) transport.Submit(frame, io.epoch);
+            }
+        }
+
+        // Present only acknowledged output, never a queued or failed command.
+        const bool outputReady = io.confirmed && io.Connected() && io.Responsive(nowMs);
+        const bool audioOwnsPad = usbAudioActive && (audioHaptics->IsPhysicalUsbEndpoint() || io.Connected());
+        bsi_ds::hooks::SetRuntimeFlags(cfg, outputAllowed && (outputReady || audioOwnsPad), sceneAudio && audioOwnsPad);
+        if (!outputAllowed || !outputReady || suspended) {
+            lastLeftTrig = bsi_ds::TriggerCommand::MakeOff();
+            lastRightTrig = bsi_ds::TriggerCommand::MakeOff();
+            lastLightbar = {0, 0, 0, 0};
+        } else {
+            const auto& applied = io.applied;
+            if (applied.hasLeftTrigger) lastLeftTrig = applied.leftTrigger;
+            if (applied.hasRightTrigger) lastRightTrig = applied.rightTrigger;
+            if (applied.hasLightbar) lastLightbar = applied.lightbar;
+            if (io.lastPulseMs && io.lastPulseMs != seenPulseMs) {
+                seenPulseMs = io.lastPulseMs;
+                lastHapticFreqHz = applied.haptic.frequencyHz;
+                lastHapticIntensity = applied.haptic.useHdPreset ? applied.haptic.hdIntensity
+                                     : std::max(applied.haptic.largeMotorLeft, applied.haptic.smallMotorRight);
+            }
+        }
+
+        // Publish live read-only telemetry (~30 Hz) for BSIDualSenseControl.exe
+        if (telemetry.IsOpen() && (nowMs - lastTelemetryMs >= 33)) {
+            lastTelemetryMs = nowMs;
+            const auto st = bsi_ds::hooks::GetStats();
+            bsi_ds::LiveTelemetryData td{};
+            td.gamePid = GetCurrentProcessId();
+            td.configReloadCount = configReloadCount;
+            td.lastUpdateTickMs = nowMs;
+            td.modEnabled = cfg.enabled ? 1 : 0;
+            td.inGameplay = snap.inGameplay ? 1 : 0;
+            td.paused = snap.paused ? 1 : 0;
+            td.inMenu = snap.inMenu ? 1 : 0;
+            td.inLoading = snap.inLoading ? 1 : 0;
+            td.inCinematic = snap.inCinematic ? 1 : 0;
+            td.inputLocked = snap.inputLocked ? 1 : 0;
+            td.playerAlive = snap.playerAlive ? 1 : 0;
+
+            td.weaponCategory = static_cast<uint8_t>(snap.weapon);
+            td.weaponReloading = snap.weaponReloading ? 1 : 0;
+            td.weaponFiring = snap.weaponFiring ? 1 : 0;
+            td.weaponZoomed = snap.weaponZoomed ? 1 : 0;
+            td.ammoInMag = snap.ammoInMag;
+            td.maxMagAmmo = snap.maxMagAmmo;
+            td.spareAmmo = snap.spareAmmo;
+            td.weaponHeatOrCharge = snap.weaponHeatOrCharge;
+            std::memcpy(td.weaponArchetype, snap.weaponArchetype, sizeof(td.weaponArchetype));
+
+            td.vigorCategory = static_cast<uint8_t>(snap.vigor);
+            td.vigorHasEnoughSalts = snap.vigorHasEnoughSalts ? 1 : 0;
+            td.vigorHolding = snap.vigorHolding ? 1 : 0;
+            td.vigorFireMode = snap.vigorFireMode;
+            td.currentSalts = snap.currentSalts;
+            td.maxSalts = snap.maxSalts;
+            td.vigorSaltCost = snap.vigorSaltCost;
+            td.vigorHoldSeconds = snap.vigorHoldSeconds;
+            std::memcpy(td.vigorArchetype, snap.vigorArchetype, sizeof(td.vigorArchetype));
+
+            td.health = snap.health;
+            td.maxHealth = snap.maxHealth;
+            td.hasShield = snap.hasShield ? 1 : 0;
+            td.shieldBroken = snap.shieldBroken ? 1 : 0;
+            td.shieldRecharging = snap.shieldRecharging ? 1 : 0;
+            td.onSkyline = snap.onSkyline ? 1 : 0;
+            td.isFalling = snap.isFalling ? 1 : 0;
+            td.rawLeftTrigger = snap.rawLeftTrigger;
+            td.rawRightTrigger = snap.rawRightTrigger;
+            td.shieldFraction = snap.shieldFraction;
+            td.horizontalSpeedUu = snap.horizontalSpeedUu;
+
+            td.serverReachable = effectiveCaps.serverReachable ? 1 : 0;
+            td.controllerConnected = effectiveCaps.controllerConnected ? 1 : 0;
+            td.connectionKind = static_cast<uint8_t>(effectiveCaps.connection);
+            td.supportsAdaptiveTriggers = effectiveCaps.supportsAdaptiveTriggers ? 1 : 0;
+            td.supportsLightbar = effectiveCaps.supportsLightbar ? 1 : 0;
+            td.supportsRumble = effectiveCaps.supportsRumble ? 1 : 0;
+            td.supportsHdHaptics = effectiveCaps.supportsHdHaptics ? 1 : 0;
+            td.usesDirectAudioHaptics = usbAudioActive ? 1 : 0;
+            td.menuPulses = menuPulses;
+            td.footstepPulses = steps;
+            td.lastInteraction = lastInteraction;
+            td.interactionPulses = static_cast<uint16_t>(std::min(interactions, 65535u));
+            td.ambientUpdates = ambientUpdates;
+            td.menuActive = mode == Mode::Menu;
+            td.gameAudioRequested = cfg.enableAudioHapticsSupplement;
+            td.gameAudioAvailable = captureRequested && gameAudio.Available();
+            td.bassLevel = usbAudioActive ? static_cast<uint8_t>(std::max(env.left, env.right) * 100.f) : 0;
+            td.rainLevel = usbAudioActive ? static_cast<uint8_t>(env.rain * 100.f) : 0;
+            td.lighthouse = snap.lighthouse;
+            td.padSource = static_cast<uint8_t>(source);
+            td.inputAssigned = assigned;
+            td.uncertainBinding = binding.ambiguous;
+            td.outputConfirmed = outputReady && outputAllowed && !suspended;
+            td.dsxIndex = effectiveCaps.dsxIndex;
+            td.failedWrites = io.failedWrites;
+            td.expiredPulses = io.expiredPulses;
+            td.batteryLevel = effectiveCaps.batteryLevel;
+            CopyStr(td.backendName, effectiveCaps.backendName);
+            CopyStr(td.deviceType, effectiveCaps.deviceType);
+            CopyStr(td.audioEndpoint, audioHaptics->EndpointName());
+
+            td.leftTriggerMode = static_cast<uint8_t>(lastLeftTrig.mode);
+            td.leftTriggerParamCount = lastLeftTrig.paramCount;
+            for (int i = 0; i < 11; ++i) td.leftTriggerParams[i] = lastLeftTrig.params[i];
+            td.rightTriggerMode = static_cast<uint8_t>(lastRightTrig.mode);
+            td.rightTriggerParamCount = lastRightTrig.paramCount;
+            for (int i = 0; i < 11; ++i) td.rightTriggerParams[i] = lastRightTrig.params[i];
+
+            td.lightbarR = lastLightbar.r;
+            td.lightbarG = lastLightbar.g;
+            td.lightbarB = lastLightbar.b;
+            td.lightbarBrightness = lastLightbar.brightness;
+
+            td.lastEventType = lastEventType;
+            td.lastHapticFreqHz = lastHapticFreqHz;
+            td.lastHapticIntensity = lastHapticIntensity;
+            td.lastEventTickMs = lastEventTickMs;
+
+            td.buildVerified = st.buildVerified ? 1 : 0;
+            td.inputBridgeConnected = st.inputBridgeConnected ? 1 : 0;
+            td.psButtonIconsActive = st.psButtonIconsActive ? 1 : 0;
+            td.hooksInstalled = st.installedCount;
+            td.hooksFailed = st.failedCount;
+            td.viewPointCalls = st.viewPointCalls;
+            td.weaponFireEvents = st.weaponFireEvents;
+            td.vigorCastEvents = st.vigorCastEvents;
+            td.reloadEvents = st.reloadEvents;
+            td.shieldEvents = st.shieldEvents;
+            td.meleeEvents = st.meleeEvents;
+            td.skylineEvents = st.skylineEvents;
+            td.xinputGetCalls = st.xinputGetCalls;
+            td.xinputSetCalls = st.xinputSetCalls;
+            td.vanillaRumbleSuppressed = st.vanillaRumbleSuppressed;
+            td.droppedEvents = st.droppedEvents;
+            td.coalescedEvents = st.coalescedEvents;
+            td.filteredEvents = filteredEvents;
+            td.feedbackTick = computeStats;
+            td.queueToAck = io.queueToAck;
+            td.backendWrite = io.backendWrite;
+            td.eventToAck = io.eventToAck;
+            td.eventToBuffer = audioHaptics->EventToBuffer();
+
+            telemetry.Publish(td);
+        }
+
+        // Report state transitions separately from 30s throughput totals. A bridge
+        // handle alone does not identify the player. No input values or device IDs.
+        const auto phase = bsi_ds::hooks::detail::SampleName(snap);
+        const bool changedGate = !loggedPhase || std::strcmp(phase, loggedPhase) != 0 ||
+            source != loggedSource || assigned != loggedAssigned || usbAudioActive != loggedAudio ||
+            cfg.enabled != loggedEnabled || io.Connected() != loggedConnected || outputReady != loggedReady;
+        if (!lastStateLog || (changedGate && nowMs - lastStateLog >= 350) || nowMs - lastStateLog >= 10000) {
+            const auto st = bsi_ds::hooks::GetStats();
+            bsi_ds::log::Info("Gate: phase=%s input=%s assigned=%d nativeOptIn=%d enabled=%d active=%d "
+                              "connected=%d confirmed=%d audio=%d muted=%d writesFailed=%u "
+                              "views=%u published=%u playing=%u stage=%s rumbleNonzero=%u translated=%u scenePulses=%u "
+                              "paused=%d loading=%d cinematic=%d locked=%d alive=%d detailedMelee=%d "
+                              "bridgeReads=%u nativeReads=%u missingReads=%u lastInputError=%u",
+                              phase, bsi_ds::hooks::detail::InputName(source), assigned, cfg.nativeSlotIsDualSense,
+                              cfg.enabled, outputAllowed && !suspended, io.Connected(), outputReady, usbAudioActive,
+                              audioHaptics->IsMutedOrSilent(), io.failedWrites, st.viewPointCalls, st.samplesPublished,
+                              st.playingSamples, st.sampleStage, st.nonzeroRumble, st.translatedRumble, scenePulses,
+                              snap.paused, snap.inLoading, snap.inCinematic, snap.inputLocked, snap.playerAlive,
+                              detailedMeleeAtStart, st.bridgeReads, st.nativeReads, st.missingReads, st.lastInputError);
+            bsi_ds::log::Info("Touch: menu=%u steps=%u ambient=%u lighthouse=%d openingRain=%d "
+                              "gameAudio=%d requested=%d available=%d lowPeak=%u rainPeak=%u "
+                              "playerStepFx=%u syncedSteps=%u estimatedSteps=%u stickSelections=%u interactions=%u",
+                              menuPulses, steps, ambientUpdates, snap.lighthouse, opening > 0,
+                              cfg.enableAudioHapticsSupplement, captureRequested, gameAudio.Available(),
+                              static_cast<unsigned>(bassPeak), static_cast<unsigned>(rainPeak),
+                              st.playerStepEffects, syncedSteps, steps - syncedSteps, stickChanges, interactions);
+            if (interactions) {
+                using K = bsi_ds::InteractionKind;
+                const auto count = [&](K kind) { return actionCounts[static_cast<int>(kind)]; };
+                bsi_ds::log::Info("Actions: use=%u open=%u item=%u coins=%u heal=%u salts=%u ammo=%u "
+                                  "weapon=%u vigor=%u zoomIn=%u zoomOut=%u jump=%u crouch=%u stand=%u "
+                                  "railSwap=%u reverse=%u shieldFull=%u",
+                                  count(K::Use), count(K::Container), count(K::Pickup), count(K::Coins),
+                                  count(K::Health), count(K::Salts), count(K::Ammo), count(K::Weapon),
+                                  count(K::Vigor), count(K::ZoomIn), count(K::ZoomOut), count(K::Jump),
+                                  count(K::Crouch), count(K::Stand), count(K::Transfer), count(K::Reverse),
+                                  count(K::ShieldFull));
+            }
+            bassPeak = rainPeak = 0;
+            loggedPhase = phase;
+            loggedSource = source;
+            loggedAssigned = assigned;
+            loggedEnabled = cfg.enabled;
+            loggedAudio = usbAudioActive;
+            loggedConnected = io.Connected();
+            loggedReady = outputReady;
+            lastStateLog = nowMs;
+        }
+
+        // Periodic lightweight heartbeat summary (every 30s)
+        if (nowMs - lastStatsLogMs >= 30000) {
+            lastStatsLogMs = nowMs;
+            const auto st = bsi_ds::hooks::GetStats();
+            bsi_ds::log::Info("Stats: vp=%u fire=%u vigor=%u reload=%u shield=%u melee=%u sky=%u xiGet=%u xiSet=%u suppressed=%u conn=%d usbAudio=%d bridge=%d psIcons=%d",
+                              st.viewPointCalls, st.weaponFireEvents, st.vigorCastEvents,
+                              st.reloadEvents, st.shieldEvents, st.meleeEvents, st.skylineEvents,
+                              st.xinputGetCalls, st.xinputSetCalls, st.vanillaRumbleSuppressed,
+                              io.Connected() ? 1 : 0,
+                              usbAudioActive ? 1 : 0,
+                              st.inputBridgeConnected ? 1 : 0,
+                              st.psButtonIconsActive ? 1 : 0);
+            const auto buffer = audioHaptics->EventToBuffer();
+            bsi_ds::log::Info("Feedback: dropped=%u coalesced=%u filtered=%u expired=%u; p95_us (samples): "
+                              "tick=%u(%u) queueToAck=%u(%u) write=%u(%u) eventToAck=%u(%u) eventToBuffer=%u(%u)",
+                              st.droppedEvents, st.coalescedEvents, filteredEvents, io.expiredPulses,
+                              computeStats.p95Us, computeStats.count, io.queueToAck.p95Us, io.queueToAck.count,
+                              io.backendWrite.p95Us, io.backendWrite.count, io.eventToAck.p95Us, io.eventToAck.count,
+                              buffer.p95Us, buffer.count);
+        }
+
+        Sleep(8);
+    }
+
+    bsi_ds::log::Info("Worker stopping: resetting DualSense to user profile...");
+    telemetry.Close();
+    gameAudio.Stop();
+    bsi_ds::hooks::Uninstall();
+    audioHaptics->SilenceAll();
+    audioHaptics->Stop();
+    transport.Shutdown();
+
+    const auto st = bsi_ds::hooks::GetStats();
+    bsi_ds::log::Info("Final stats: buildVerified=%d hooks=%d/%d vp=%u fire=%u vigor=%u reload=%u shield=%u melee=%u sky=%u xiGet=%u xiSet=%u",
+                      st.buildVerified ? 1 : 0, st.installedCount, st.installedCount + st.failedCount,
+                      st.viewPointCalls, st.weaponFireEvents, st.vigorCastEvents,
+                      st.reloadEvents, st.shieldEvents, st.meleeEvents, st.skylineEvents,
+                      st.xinputGetCalls, st.xinputSetCalls);
+    bsi_ds::log::Info("BSI-DualSense orderly shutdown complete.");
+    bsi_ds::log::Shutdown();
+    return 0;
+}
+
+DWORD WINAPI WorkerMain(LPVOID) {
+    const DWORD result = RunWorker();
+    FreeLibraryAndExitThread(g_selfModule, result);
+}
+
+} // namespace
+
+// Optional cooperative teardown for a host unloading the mod explicitly. Call outside
+// DllMain while holding a module reference. On timeout the worker still owns its reference.
+#pragma comment(linker, "/EXPORT:BSIDS_Shutdown=_BSIDS_Shutdown@4")
+extern "C" BOOL WINAPI BSIDS_Shutdown(DWORD timeoutMs) {
+    g_stopRequested.store(true);
+    return !g_workerThread || WaitForSingleObject(g_workerThread, timeoutMs) == WAIT_OBJECT_0;
+}
+
+BOOL WINAPI DllMain(HINSTANCE hInst, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(hInst);
+        // Keep a reference until all callbacks, devices and threads are retired.
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                                reinterpret_cast<LPCWSTR>(hInst), &g_selfModule)) return FALSE;
+        g_workerThread = CreateThread(nullptr, 0, WorkerMain, nullptr, 0, nullptr);
+        if (!g_workerThread) return FALSE;
+    } else if (reason == DLL_PROCESS_DETACH) {
+        // No joins, device operations or crash callbacks under loader lock.
+        g_stopRequested.store(true);
+        if (g_workerThread) CloseHandle(g_workerThread);
+    }
+    return TRUE;
+}

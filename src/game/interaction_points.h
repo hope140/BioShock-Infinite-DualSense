@@ -1,0 +1,43 @@
+#pragma once
+
+#include <cstdint>
+
+namespace bsi_ds::hooks::points {
+
+// Optional observers for the fingerprinted Legacy build. Verify each entry
+// separately. Absolute image addresses in the rail functions relocate at load.
+struct Point {
+    const char* name;
+    uint32_t rva;
+    uint8_t stackBytes;
+    uint16_t scanBytes;
+    const char* mask;
+    uint8_t start[16];
+};
+
+// The Flash callback and the programmatic setter both compare the old and
+// new indices, skipping equal indices and -1, before calling this helper.
+inline constexpr Point Selection{"ClikList::SelectionChanged", 0x8D9F40, 0, 0x26, "xxxxxxxxxxxxx",
+    {0x0F,0xB6,0x81,0xE8,0,0,0,0x48,0x83,0xF8,0x05,0x77,0x72}};
+inline constexpr Point Completed{"HUD::CompletedButtonUse", 0xA0D0C0, 0, 0x80, "xxxxxxxxxxxxxxxx",
+    {0x56,0x8B,0xF1,0x0F,0xB6,0x86,0x94,1,0,0,0x83,0xA6,0xAC,1,0,0}};
+inline constexpr Point Open{"AXPC::ClientOpenContainerSearchUI", 0x6E9440, 4, 0x80, "xxxxxxxxxxxxxx",
+    {0x53,0x57,0x8B,0xF9,0x8B,0x9F,0x28,0x18,0,0,0x85,0xDB,0x74,0x4B}};
+// Shared grant implementation reached from ClientAcquireLootItem and local
+// acquisition. The item is an opaque reference, not the owning RPC value.
+inline constexpr Point Grant{"AXPC::AcquireLoot", 0x6E26B0, 20, 0x611, "xxxxxxxxxxxxxxx",
+    {0x83,0xEC,0x44,0x53,0x55,0x8B,0x6C,0x24,0x50,0x8B,0xD9,0x56,0x57,0x8B,0xCD}};
+inline constexpr Point Credit{"Wallet::Credit", 0x98D2D0, 4, 0xD9, "xxxxxxxxxxxxxx",
+    {0x83,0xEC,8,0x53,0x55,0x56,0x57,0x8B,0xF1,0xE8,0x32,0x1A,0,0}};
+inline constexpr Point Jump{"AXPawn::DoJump", 0x6A91E0, 4, 0x216, "xxxxxxxxxxxxxx",
+    {0x83,0xEC,0x0C,0x53,0x8B,0xD9,0x56,0x57,0x8B,0x8B,0x18,2,0,0}};
+inline constexpr Point Transfer{"AXPC::TBarToTBarLookAtTransfer", 0x707EB0, 0, 0xA0, "xxxxx????xxxxxxx",
+    {0x56,0x8B,0xF1,0x8B,0x0D,0,0,0,0,0xE8,0xA2,0xD3,0xCB,0xFF,0x85,0xC0}};
+inline constexpr Point Reverse{"AXPC::TBarToTBarReverse", 0x707F50, 0, 0xC7, "xxxxxxxx????xxxx",
+    {0x83,0xEC,0x24,0x56,0x8B,0xF1,0x8B,0x0D,0,0,0,0,0xE8,0xFF,0xD2,0xCB}};
+
+inline constexpr uint32_t kPawnStance = 0x22C; // IsCrouched reads bit 3.
+inline constexpr uint32_t kContainerScreen = 0x182C;
+inline constexpr uint32_t kWalletOverride = 0x4B4, kInlineWallet = 0x4B8, kBalance = 0x54;
+
+} // namespace bsi_ds::hooks::points

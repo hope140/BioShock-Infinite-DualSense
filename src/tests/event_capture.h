@@ -1,0 +1,178 @@
+#pragma once
+
+// Synthetic object identities and sampled values only. No engine hooks or device I/O.
+void TestEventCapture() {
+    using namespace bsi_ds;
+    namespace capture = bsi_ds::hooks::capture;
+    g_currentSuite = "Event capture, resource edges, lifecycle and movement";
+    std::printf("[SUITE] %s\n", g_currentSuite.c_str());
+
+    int pc{}, pawn{}, cls{}, dlc{}, gun{}, alternate{}, vigor{};
+    capture::Equipment slot{};
+    CHECK(!slot.Observe(nullptr, nullptr));
+    CHECK(slot.Observe(&gun, nullptr)); // archetype not ready yet
+    CHECK(!slot.Observe(&gun, &cls) && slot.archetype == &cls);
+    CHECK(!slot.Observe(&gun, nullptr) && slot.archetype == &cls);
+    CHECK(slot.Observe(&gun, &dlc)); // engine reused the actor address
+    CHECK(slot.Observe(&alternate, &dlc)); // same weapon category, different instance
+    CHECK(slot.Observe(nullptr, nullptr) && slot.generation == 4);
+
+    // A lighthouse inventory may expose the melee object while neither hand
+    // holds an item. Index zero and the unsigned "no slot" sentinel are empty.
+    using capture::Hand;
+    int melee{};
+    CHECK(!capture::IsHandIndex(0, patterns::kMgrMaxSlotIndex));
+    CHECK(!capture::IsHandIndex(UINT32_MAX, patterns::kMgrMaxSlotIndex));
+    CHECK(capture::IsHandIndex(1, patterns::kMgrMaxSlotIndex));
+    CHECK(capture::IsHandIndex(patterns::kMgrMaxSlotIndex, patterns::kMgrMaxSlotIndex));
+    CHECK(!capture::IsHandIndex(patterns::kMgrMaxSlotIndex + 1, patterns::kMgrMaxSlotIndex));
+    capture::HandSlot current{&gun, true}, empty{nullptr, true}, unreadable{};
+    CHECK(current.Matches(&gun, nullptr));
+    CHECK(!current.Matches(&alternate, &alternate));
+    CHECK(!empty.Matches(&gun, &gun));
+    CHECK(unreadable.Matches(&gun, &gun));
+    CHECK(!unreadable.Matches(&gun, nullptr));
+    CHECK(!unreadable.Matches(&gun, &alternate));
+    CHECK(!unreadable.Matches(nullptr, nullptr));
+    CHECK(capture::ValidHand(&gun, &melee, &vigor, &pawn, &pawn, Hand::Gun, Hand::Gun));
+    CHECK(capture::ValidHand(&vigor, &melee, &gun, &pawn, &pawn, Hand::Vigor, Hand::Vigor));
+    CHECK(!capture::ValidHand(&melee, &melee, nullptr, &pawn, &pawn, Hand::Vigor, Hand::Vigor));
+    CHECK(!capture::ValidHand(&gun, &melee, &gun, &pawn, &pawn, Hand::Gun, Hand::Gun));
+    CHECK(!capture::ValidHand(&gun, &melee, nullptr, &pawn, &alternate, Hand::Gun, Hand::Gun));
+    CHECK(!capture::ValidHand(&gun, &melee, nullptr, &pawn, &pawn, Hand::Gun, Hand::Vigor));
+    CHECK(!capture::ValidHand(&gun, &melee, nullptr, &pawn, &pawn, Hand::Unknown, Hand::Gun));
+    CHECK(!capture::CanInspectMelee(ModConfig{}.enableDetailedMelee, true, true, &melee, &pawn, &pawn));
+    CHECK(!capture::CanInspectMelee(true, false, false, &melee, &pawn, &pawn));
+    CHECK(!capture::CanInspectMelee(true, true, true, &melee, &pawn, &alternate));
+    CHECK(!capture::CanInspectMelee(true, true, true, nullptr, &pawn, &pawn));
+    CHECK(capture::CanInspectMelee(true, true, false, &melee, &pawn, &pawn));
+    CHECK(capture::CanInspectMelee(true, false, true, &melee, &pawn, &pawn));
+    CHECK(capture::ValidFireMode(0) && capture::ValidFireMode(1));
+    CHECK(!capture::ValidFireMode(2) && !capture::ValidFireMode(255));
+
+    capture::SampleGate samples{};
+    CHECK(samples.Begin(1000));
+    samples.Finish();
+    CHECK(!samples.Begin(1009));
+    CHECK(samples.Begin(1010));
+    CHECK(!samples.Begin(1020)); // Nested callback while resolving UE properties.
+    samples.Finish();
+    unsigned published = 0;
+    for (unsigned call = 0; call < 20000; ++call) {
+        if (!samples.Begin(2000 + call / 20)) continue;
+        ++published;
+        samples.Finish();
+    }
+    CHECK(published == 100); // 20k viewpoint calls over 1s at a 1ms timer resolution.
+    capture::ClassKey properties{};
+    CHECK(properties.Changed(&cls));
+    CHECK(!properties.Changed(nullptr) && !properties.Changed(&cls));
+    CHECK(properties.Changed(&dlc));
+
+    capture::PlayerLife life{};
+    CHECK(life.Observe(&pc, &pawn, &cls, true, false));
+    CHECK(!life.Observe(&pc, &pawn, &cls, true, false));
+    CHECK(life.Observe(&pc, &pawn, &cls, false, false));
+    CHECK(!life.Observe(&pc, &pawn, &cls, false, false));
+    CHECK(life.Observe(&pc, &pawn, &cls, true, false)); // respawn, same address
+    CHECK(life.Observe(&pc, &pawn, &cls, true, true));  // long sampling gap
+    CHECK(life.Observe(&pc, &pawn, &dlc, true, false));
+    CHECK(life.generation == 5);
+
+    capture::FireAttempt shot{&gun};
+    CHECK(!shot.Empty(1, false));
+    CHECK(!shot.Empty(-1, false));
+    CHECK(!shot.Empty(0, true));
+    CHECK(shot.Empty(0, false));
+    capture::FireAttempt nested{&vigor, &shot};
+    nested.Consumed(&gun);
+    CHECK(shot.consumed && !nested.consumed && !shot.Empty(0, false));
+    CHECK(!nested.Insufficient(10, 10)); // last affordable cast
+    CHECK(nested.Insufficient(9, 10));
+    CHECK(!nested.Insufficient(-1, 10) && nested.Insufficient(0, 0));
+    nested.Consumed(&vigor);
+    nested.Ended(&vigor);
+    CHECK(!nested.Insufficient(0, 10) && nested.ended && !shot.ended);
+
+    capture::Reload reload{};
+    CHECK(!reload.End());
+    CHECK(reload.Start() && !reload.Start());
+    CHECK(!capture::Reload::Inserted(true, 4, 4, 1));
+    CHECK(capture::Reload::Inserted(true, 4, 5, 1));
+    CHECK(capture::Reload::Inserted(true, 5, 6, 1));
+    CHECK(!capture::Reload::Inserted(false, 4, 5, 0));
+    CHECK(reload.End() && !reload.End());
+    reload.Sample(true);
+    reload.Sample(false);
+    CHECK(!reload.End());
+
+    capture::VigorHold hold{};
+    CHECK(hold.Begin(1000) && !hold.Begin(1100));
+    CHECK(hold.Update(1250, true, true, 0) && hold.Elapsed(1250) == 250);
+    CHECK(!hold.Update(1251, true, true, 0));
+    CHECK(!hold.Update(1500, true, true, 0)); // stale engine firing bit
+    CHECK(!hold.End());
+    CHECK(hold.Begin(1800) && hold.Elapsed(2120) == 320);
+    CHECK(hold.End() && !hold.Update(2130, true, false, 0));
+    CHECK(!hold.Update(2140, false, false, 0));
+    CHECK(hold.Update(2150, true, false, 0) && hold.Elapsed(2150) == 0);
+
+    GameStateSnapshot snap{};
+    capture::VigorHold disconnected{};
+    CHECK(disconnected.Begin(3000));
+    CHECK(disconnected.Update(3020, true, true, 200));
+    CHECK(!disconnected.Update(3060, true, false, 0));
+    CHECK(!disconnected.Update(3090, true, true, 0) && !disconnected.since);
+    CHECK(disconnected.Begin(3100) && disconnected.Elapsed(3110) == 10);
+    capture::VigorHold keyboard{};
+    CHECK(keyboard.Begin(3000) && keyboard.Update(3600, true, false, 0));
+
+    capture::Shield shield{};
+    float fraction = 0;
+    shield.Discharge();
+    CHECK(!shield.Update(snap, 2, 0, 100, fraction) && snap.shieldBroken);
+    shield.Recharge();
+    CHECK(!shield.Update(snap, 0, 20, 100, fraction) && snap.shieldRecharging);
+    CHECK(!shield.Update(snap, 4, 100, 100, fraction) && !snap.shieldRecharging);
+    CHECK(shield.Update(snap, 0, 80, 100, fraction) && std::fabs(fraction - .2f) < .0001f);
+    CHECK(!shield.Update(snap, 0, 20, 50, fraction)); // a different meter
+    shield.Recharge();
+    CHECK(!shield.Update(snap, 0, -1, 0, fraction) && snap.shieldRecharging);
+    CHECK(!shield.Update(snap, 0, -1, 0, fraction) && !snap.shieldRecharging);
+    CHECK(!shield.Update(snap, 0, 15, 50, fraction)); // no previous valid sample
+
+    capture::MeleeSwing swing{&gun};
+    CHECK(swing.Result(false) == GameEventType::None);
+    CHECK(swing.Result(true) == GameEventType::MeleeHit);
+    CHECK(!swing.Miss(&alternate));
+    CHECK(swing.Miss(&gun) && !swing.Miss(&gun));
+    CHECK(swing.Result(true) == GameEventType::MeleeMiss);
+    capture::Retry retry{};
+    CHECK(retry.Try(0) && !retry.Try(499));
+    CHECK(retry.Try(500) && retry.Try(1500) && retry.Try(3500));
+    CHECK(!retry.Try(99999));
+
+    capture::Movement movement{};
+    capture::Position pos{};
+    auto sample = [&](uint64_t t, uint8_t physics, float x) {
+        snap.timestampMs = t;
+        pos.x = x;
+        return movement.Update(snap, physics, &pos, 0.01f);
+    };
+    CHECK(sample(100, 1, 0).type == GameEventType::None);
+    CHECK(sample(110, 0x11, 9).type == GameEventType::SkylineAttach);
+    CHECK(snap.onSkyline && std::fabs(snap.horizontalSpeedUu - 900.0f) < .01f);
+    CHECK(sample(120, 0x11, 18).type == GameEventType::None);
+    CHECK(sample(130, 2, 20).type == GameEventType::SkylineDetach);
+    CHECK(sample(389, 1, 30).type == GameEventType::None);
+    CHECK(sample(400, 2, 35).type == GameEventType::None);
+    const auto landing = sample(660, 1, 45);
+    CHECK(landing.type == GameEventType::GroundLanding && landing.param1 == .18f);
+    CHECK(sample(670, 0x11, 90000).type == GameEventType::None);
+    CHECK(snap.horizontalSpeedUu == 0.0f);
+    CHECK(movement.Update(snap, 1, nullptr, .01f).type == GameEventType::None);
+    CHECK(sample(680, 0x11, 0).type == GameEventType::None);
+    CHECK(sample(690, 2, 10).type == GameEventType::SkylineDetach);
+    movement = {}; // gap, pause, load or new pawn
+    CHECK(sample(2010, 1, 10).type == GameEventType::None);
+}

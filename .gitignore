@@ -1,0 +1,52 @@
+# Local deployments, controller settings and saved games
+/backups/
+/build/
+/dist/
+/BSIDualSenseControl.exe
+/bsi_dualsense.ini
+/imgui.ini
+*.bin
+*.sav
+*.dsx
+*.log
+*.log.prev
+*.bak
+*.tmp
+*.dmp
+*.mdmp
+*.zip
+
+# Compiler and IDE output
+.vs/
+.vscode/
+.idea/
+*.obj
+*.lib
+*.exp
+*.dll
+*.exe
+*.res
+*.pdb
+*.ilk
+*.user
+*.suo
+*.VC.db
+*.tlog
+*.pch
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Local credentials
+.env
+.env.*
+*.pfx
+*.pem
+*.key
+
+# Vendor only the MinHook sources, headers and attribution used by this project.
+/third_party/minhook/*
+!/third_party/minhook/include/
+!/third_party/minhook/src/
+!/third_party/minhook/AUTHORS.txt
+!/third_party/minhook/LICENSE.txt
