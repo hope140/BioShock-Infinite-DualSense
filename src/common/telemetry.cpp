@@ -7,11 +7,15 @@
 namespace bsi_ds {
 namespace {
 
+// V1.0 v4 publishers zero this reserved word. Keep both the mapping name
+// and byte layout compatible, including a real 0% reading from newer DLLs.
+constexpr uint32_t kHasEndpointVolume = 1u;
+
 struct TelemetrySharedBlock {
     uint32_t magic;
     uint32_t version;
     volatile LONG seq; // even = consistent, odd = writer updating
-    uint32_t reserved;
+    uint32_t features;
     LiveTelemetryData data;
 };
 
@@ -53,6 +57,7 @@ void TelemetryPublisher::Publish(const LiveTelemetryData& data) {
     if (!view_) return;
     auto* blk = static_cast<TelemetrySharedBlock*>(view_);
     InterlockedIncrement(&blk->seq); // now odd (writing)
+    blk->features = kHasEndpointVolume;
     blk->data = data;
     MemoryBarrier();
     InterlockedIncrement(&blk->seq); // now even (published)
@@ -112,6 +117,10 @@ bool TelemetryReader::Read(LiveTelemetryData& outData) {
             continue;
         }
         LiveTelemetryData tmp = blk->data;
+        if (!(blk->features & kHasEndpointVolume)) {
+            tmp.audioEndpointVolume = 255;
+            tmp.audioEndpointMuted = 0;
+        }
         MemoryBarrier();
         const LONG s2 = *static_cast<const volatile LONG*>(&blk->seq);
         if (s1 == s2) {

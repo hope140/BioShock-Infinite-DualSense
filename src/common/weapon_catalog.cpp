@@ -21,10 +21,10 @@ bool Has(const std::string& haystack, const char* needle) {
 }
 
 int ScaleAmp(int base, float mult, int maxCap = 8) {
-    if (base <= 0) return 0;
+    if (base <= 0 || mult <= 0.001f || maxCap <= 0) return 0;
     int v = static_cast<int>(std::lround(static_cast<float>(base) * mult));
     if (v < 1 && mult > 0.05f) v = 1;
-    return std::clamp(v, 1, std::clamp(maxCap, 1, 8));
+    return std::clamp(v, 0, std::clamp(maxCap, 1, 8));
 }
 
 } // namespace
@@ -184,35 +184,74 @@ bool IsAutomaticWeapon(WeaponCategory cat) {
 TriggerCommand BuildWeaponTrigger(const GameStateSnapshot& st,
                                   bool recentlyFired,
                                   bool inRecoilKick,
-                                  const ModConfig& cfg) {
-    if (!cfg.enableWeaponTriggers || st.weapon == WeaponCategory::None) {
+                                  const ModConfig& cfg,
+                                  int measuredAutoHz) {
+    const float wMult = cfg.masterIntensity * cfg.weaponTriggerIntensity;
+    if (!cfg.enableWeaponTriggers || st.weapon == WeaponCategory::None || wMult <= 0.001f) {
         return TriggerCommand::MakeOff();
     }
-    // Reloading immediately pauses firing trigger resistance so the finger rests cleanly.
+
+    auto f = [&](int base) { return cfg.scaleTriggerForce(base, true); };
+
+    // Priority 1: Brief post-shot recoil kickback ALWAYS wins over empty-mag / auto-reload
+    // so single-shot weapons (RPG, Heater) and final rounds NEVER lose their mechanical kick!
+    if (inRecoilKick) {
+        switch (st.weapon) {
+            case WeaponCategory::RPG:
+                return TriggerCommand::MakeVibration(1, ScaleAmp(8, wMult, cfg.maxTriggerForce), 14);
+            case WeaponCategory::Shotgun:
+                return TriggerCommand::MakeVibration(1, ScaleAmp(7, wMult, cfg.maxTriggerForce), 16);
+            case WeaponCategory::Heater:
+                return TriggerCommand::MakeVibration(1, ScaleAmp(7, wMult, cfg.maxTriggerForce), 14);
+            case WeaponCategory::VolleyGun:
+                return TriggerCommand::MakeVibration(1, ScaleAmp(7, wMult, cfg.maxTriggerForce), 17);
+            case WeaponCategory::HailFire:
+                return TriggerCommand::MakeVibration(1, ScaleAmp(6, wMult, cfg.maxTriggerForce), 19);
+            case WeaponCategory::HandCannon:
+                return TriggerCommand::MakeVibration(1, ScaleAmp(6, wMult, cfg.maxTriggerForce), 18);
+            case WeaponCategory::SniperRifle:
+                return TriggerCommand::MakeVibration(1, ScaleAmp(6, wMult, cfg.maxTriggerForce), 20);
+            case WeaponCategory::Carbine:
+                return TriggerCommand::MakeVibration(1, ScaleAmp(4, wMult, cfg.maxTriggerForce), 24);
+            case WeaponCategory::Burstgun:
+                return TriggerCommand::MakeVibration(1, ScaleAmp(4, wMult, cfg.maxTriggerForce), 30);
+            case WeaponCategory::Pistol:
+                return TriggerCommand::MakeVibration(1, ScaleAmp(3, wMult, cfg.maxTriggerForce), 28);
+            case WeaponCategory::Crossbow:
+                return TriggerCommand::MakeFeedback(1, f(3));
+            default:
+                break;
+        }
+    }
+
+    // Priority 2: Reloading pauses firing trigger resistance cleanly once any final-shot kick ends.
     if (st.weaponReloading) {
         return TriggerCommand::MakeOff();
     }
-    // Empty magazine: light mechanical dry-click stop, NEVER active shooting vibration!
+
+    // Priority 3: Empty magazine -> light mechanical dry-click stop, NEVER active shooting vibration!
     if (st.maxMagAmmo > 0 && st.ammoInMag <= 0) {
-        const int emptyForce = std::max(1, cfg.scaleTriggerForce(2, true));
-        return TriggerCommand::MakeWeapon(3, 4, emptyForce);
+        return TriggerCommand::MakeWeapon(3, 4, f(2));
     }
 
-    auto f = [&](int base) { return std::max(1, cfg.scaleTriggerForce(base, true)); };
-    const float wMult = cfg.masterIntensity * cfg.weaponTriggerIntensity;
-
-    // For automatic weapons: ONLY vibrate while actively firing real shots!
+    // Priority 4: Automatic weapons vibrate ONLY while actively firing real shots,
+    // synced to live measured fire rate when available.
     if (IsAutomaticWeapon(st.weapon) && recentlyFired) {
         switch (st.weapon) {
-            case WeaponCategory::MachineGun:
-                return TriggerCommand::MakeVibration(2, ScaleAmp(5, wMult, cfg.maxTriggerForce), 14);
-            case WeaponCategory::Repeater:
-                return TriggerCommand::MakeVibration(2, ScaleAmp(5, wMult, cfg.maxTriggerForce), 20);
+            case WeaponCategory::MachineGun: {
+                const int hz = (measuredAutoHz > 0) ? std::clamp(measuredAutoHz, 8, 24) : 14;
+                return TriggerCommand::MakeVibration(2, ScaleAmp(5, wMult, cfg.maxTriggerForce), hz);
+            }
+            case WeaponCategory::Repeater: {
+                const int hz = (measuredAutoHz > 0) ? std::clamp(measuredAutoHz, 12, 30) : 20;
+                return TriggerCommand::MakeVibration(2, ScaleAmp(5, wMult, cfg.maxTriggerForce), hz);
+            }
             case WeaponCategory::CrankGun: {
                 const float spin = std::clamp(st.weaponHeatOrCharge, 0.0f, 1.0f);
-                const int freq = 11 + static_cast<int>(std::lround(spin * 16.0f));
+                const int spinHz = 11 + static_cast<int>(std::lround(spin * 16.0f));
+                const int hz = (measuredAutoHz > 0) ? std::clamp((measuredAutoHz + spinHz) / 2, 10, 28) : spinHz;
                 const int amp = ScaleAmp(5 + (spin > 0.5f ? 2 : 1), wMult, cfg.maxTriggerForce);
-                return TriggerCommand::MakeVibration(2, amp, freq);
+                return TriggerCommand::MakeVibration(2, amp, hz);
             }
             case WeaponCategory::RadarRange: {
                 const float heat = std::clamp(st.weaponHeatOrCharge, 0.0f, 1.0f);
@@ -224,89 +263,88 @@ TriggerCommand BuildWeaponTrigger(const GameStateSnapshot& st,
         }
     }
 
-    // Brief post-shot kickback bump on heavy semi-auto / single-shot weapons
-    if (inRecoilKick) {
-        switch (st.weapon) {
-            case WeaponCategory::Shotgun:
-            case WeaponCategory::Heater:
-            case WeaponCategory::RPG:
-            case WeaponCategory::VolleyGun:
-            case WeaponCategory::HailFire:
-                return TriggerCommand::MakeVibration(1, ScaleAmp(7, wMult, cfg.maxTriggerForce), 18);
-            case WeaponCategory::HandCannon:
-            case WeaponCategory::SniperRifle:
-                return TriggerCommand::MakeVibration(1, ScaleAmp(6, wMult, cfg.maxTriggerForce), 20);
-            default:
-                break;
-        }
+    // HailFire hold-to-cook grenade feedback when trigger stays held right after launch
+    if (st.weapon == WeaponCategory::HailFire && recentlyFired && st.rawRightTrigger >= 96) {
+        return TriggerCommand::MakeFeedback(3, f(3));
     }
 
-    // Base mechanical trigger feel when ready to fire
+    // Priority 5: Base mechanical trigger wall aligned near UE3 fire threshold (early crisp break!)
     switch (st.weapon) {
         case WeaponCategory::Pistol:
-            // Crisp two-stage semi-auto break
-            return TriggerCommand::MakeWeapon(st.weaponZoomed ? 3 : 2, 5, f(4));
+            // Crisp short-travel semi-auto break (tighter when ADS)
+            return TriggerCommand::MakeWeapon(2, st.weaponZoomed ? 3 : 4, f(4));
 
         case WeaponCategory::HandCannon:
-            // Heavy double-action revolver wall with distinct mechanical break
-            return TriggerCommand::MakeWeapon(2, 6, f(7));
+            // Heavy double-action revolver wall with authoritative break
+            return TriggerCommand::MakeWeapon(2, 5, f(7));
 
         case WeaponCategory::Carbine:
-            // Precision mid-weight rifle break (tighter when ADS)
-            return TriggerCommand::MakeWeapon(st.weaponZoomed ? 3 : 2, st.weaponZoomed ? 5 : 6, f(5));
+            // Tight mid-weight rifle break (hair-trigger precision when ADS)
+            return TriggerCommand::MakeWeapon(2, st.weaponZoomed ? 3 : 4, f(5));
 
         case WeaponCategory::Burstgun:
-            // 3-round burst crisp snap
-            return TriggerCommand::MakeWeapon(2, 5, f(5));
+            // Short staccato burst break
+            return TriggerCommand::MakeWeapon(2, 4, f(5));
 
         case WeaponCategory::MachineGun:
-            // Ready stage before full-auto vibration kicks in on real shots
+            // Ready wall before full-auto vibration engages on live shots
             return TriggerCommand::MakeWeapon(2, 4, f(4));
 
         case WeaponCategory::Repeater:
-            // Lighter fast-cycling Vox trigger wall before real-shot vibration
-            return TriggerCommand::MakeWeapon(2, 4, f(3));
+            // Light fast-cycling Vox trigger wall
+            return TriggerCommand::MakeWeapon(2, 3, f(3));
 
-        case WeaponCategory::CrankGun:
-            // Heavy rotary crank resistance that winds up before full-auto rattle
-            return TriggerCommand::MakeSlopeFeedback(1, 7, f(3), f(7));
+        case WeaponCategory::CrankGun: {
+            // Heavy rotary crank resistance reacting to pre-fire spin-up heat/charge
+            const float spin = std::clamp(st.weaponHeatOrCharge, 0.0f, 1.0f);
+            const int startF = f(3 + static_cast<int>(std::lround(spin * 2.0f)));
+            const int endF = f(7 + (spin > 0.55f ? 1 : 0));
+            return TriggerCommand::MakeSlopeFeedback(1, 7, startF, endF);
+        }
 
         case WeaponCategory::Shotgun:
             // Heavy deliberate break wall
-            return TriggerCommand::MakeWeapon(2, 7, f(8));
+            return TriggerCommand::MakeWeapon(2, 6, f(8));
 
         case WeaponCategory::Heater:
-            // High-resistance heavy incinerator break
-            return TriggerCommand::MakeWeapon(3, 7, f(8));
+            // Heavy incinerator break slightly deeper than Shotgun
+            return TriggerCommand::MakeWeapon(3, 6, f(8));
 
         case WeaponCategory::SniperRifle: {
-            // Two-stage precision take-up leading into a crisp break shelf
+            // True two-stage precision take-up leading into a crisp early break shelf
             const int s1 = f(2);
             const int s2 = f(4);
             const int wall = f(st.weaponZoomed ? 7 : 6);
+            if (st.weaponZoomed) {
+                return TriggerCommand::MakeMultiPosFeedback(
+                    {0, s1, s2, wall, wall, 1, 0, 0, 0, 0});
+            }
             return TriggerCommand::MakeMultiPosFeedback(
                 {0, s1, s1, s2, wall, wall, 1, 0, 0, 0});
         }
 
         case WeaponCategory::RPG:
-            // Thick industrial launcher resistance ramping to release
-            return TriggerCommand::MakeSlopeFeedback(1, 8, f(4), f(8));
+            // Thick industrial launcher resistance ramping to ignition release
+            return TriggerCommand::MakeSlopeFeedback(1, 7, f(4), f(8));
 
         case WeaponCategory::VolleyGun:
+            // Deep heavy mortar launcher break
+            return TriggerCommand::MakeWeapon(2, 6, f(7));
+
         case WeaponCategory::HailFire:
-            // Deep grenade/flak launcher resistance
-            return TriggerCommand::MakeWeapon(3, 7, f(7));
+            // Distinct crisp pneumatic launcher break (lighter & shorter than VolleyGun)
+            return TriggerCommand::MakeWeapon(2, 5, f(6));
 
         case WeaponCategory::RadarRange:
             // Smooth electronic actuator ramp
             return TriggerCommand::MakeSlopeFeedback(2, 8, f(2), f(5));
 
         case WeaponCategory::Crossbow:
-            // Taut bowstring draw resistance
-            return TriggerCommand::MakeSlopeFeedback(1, 8, f(2), f(7));
+            // Authentic DualSense Bow (0x22) draw-tension + taut string release snap!
+            return TriggerCommand::MakeBow(1, 6, f(5), f(7));
 
         case WeaponCategory::GenericGun:
-            return TriggerCommand::MakeWeapon(2, 5, f(4));
+            return TriggerCommand::MakeWeapon(2, 4, f(4));
 
         case WeaponCategory::None:
         default:
@@ -314,13 +352,22 @@ TriggerCommand BuildWeaponTrigger(const GameStateSnapshot& st,
     }
 }
 
-TriggerCommand BuildVigorTrigger(const GameStateSnapshot& st, const ModConfig& cfg) {
-    if (!cfg.enableVigorTriggers) {
+TriggerCommand BuildVigorTrigger(const GameStateSnapshot& st,
+                                 const ModConfig& cfg,
+                                 bool inVigorReleaseKick) {
+    const float vMult = cfg.masterIntensity * cfg.vigorTriggerIntensity;
+    if (!cfg.enableVigorTriggers || vMult <= 0.001f) {
         return TriggerCommand::MakeOff();
     }
-    auto f = [&](int base) { return std::max(1, cfg.scaleTriggerForce(base, false)); };
-    // On Sky-Line, L2 acts as T-Bar brake/zoom rather than Vigor cast -> smooth light brake tension
+    auto f = [&](int base) { return cfg.scaleTriggerForce(base, false); };
+
+    // On Sky-Line, L2 acts as T-Bar brake/zoom -> dynamic brake tension reacting to real TBarProcessedYStick!
     if (st.onSkyline) {
+        if (st.skylineInputY < -0.05f) {
+            const float brake = std::clamp(-st.skylineInputY, 0.0f, 1.0f);
+            const int force = f(2 + static_cast<int>(std::lround(brake * 4.0f)));
+            return TriggerCommand::MakeFeedback(1, force);
+        }
         return TriggerCommand::MakeFeedback(2, f(2));
     }
     if (st.vigor == VigorCategory::None) {
@@ -331,9 +378,15 @@ TriggerCommand BuildVigorTrigger(const GameStateSnapshot& st, const ModConfig& c
         return TriggerCommand::MakeOff();
     }
 
-    const float vMult = cfg.masterIntensity * cfg.vigorTriggerIntensity;
-    const float charge = std::clamp(st.vigorHoldSeconds / 1.15f, 0.0f, 1.0f);
-    const bool holding = st.vigorHolding || (st.rawLeftTrigger >= 96 && st.vigorFireMode == 1);
+    // Brief mechanical L2 cast-release kickback on unleashing a Vigor
+    if (inVigorReleaseKick && st.vigor != VigorCategory::PeepingTom) {
+        return TriggerCommand::MakeVibration(1, ScaleAmp(5, vMult, cfg.maxTriggerForce), 22);
+    }
+
+    const float timeCharge = std::clamp(st.vigorHoldSeconds / 1.15f, 0.0f, 1.0f);
+    const float charge = (st.vigorPreloadLevel > 0) ? std::max(timeCharge, 0.85f) : timeCharge;
+    const bool holding = st.vigorHolding || st.vigorPreloadLevel > 0 ||
+                         (st.rawLeftTrigger >= 96 && st.vigorFireMode == 1);
 
     switch (st.vigor) {
         case VigorCategory::ShockJockey:
@@ -341,7 +394,7 @@ TriggerCommand BuildVigorTrigger(const GameStateSnapshot& st, const ModConfig& c
                 const int freq = 30 + static_cast<int>(std::lround(charge * 10.0f));
                 return TriggerCommand::MakeVibration(2, ScaleAmp(4 + (charge > 0.5f ? 2 : 0), vMult, cfg.maxTriggerForce), freq);
             }
-            return TriggerCommand::MakeWeapon(2, 5, f(4));
+            return TriggerCommand::MakeWeapon(2, 4, f(4));
 
         case VigorCategory::DevilsKiss:
             if (holding) {
@@ -353,16 +406,17 @@ TriggerCommand BuildVigorTrigger(const GameStateSnapshot& st, const ModConfig& c
 
         case VigorCategory::MurderOfCrows:
             if (holding) {
-                return TriggerCommand::MakeVibration(2, ScaleAmp(4, vMult, cfg.maxTriggerForce), 24);
+                const int freq = (charge >= 0.80f) ? 28 : 22;
+                return TriggerCommand::MakeVibration(2, ScaleAmp(4 + (charge >= 0.80f ? 1 : 0), vMult, cfg.maxTriggerForce), freq);
             }
-            return TriggerCommand::MakeWeapon(2, 5, f(4));
+            return TriggerCommand::MakeWeapon(2, 4, f(4));
 
         case VigorCategory::BuckingBronco:
             if (holding) {
                 const int endF = f(5 + static_cast<int>(std::lround(charge * 3.0f)));
                 return TriggerCommand::MakeSlopeFeedback(1, 8, f(3), endF);
             }
-            return TriggerCommand::MakeWeapon(2, 6, f(5));
+            return TriggerCommand::MakeWeapon(2, 5, f(5));
 
         case VigorCategory::Possession:
             if (holding) {
@@ -372,26 +426,22 @@ TriggerCommand BuildVigorTrigger(const GameStateSnapshot& st, const ModConfig& c
 
         case VigorCategory::Undertow:
             if (holding) {
-                // Sustained hydraulic water-tentacle pull tension
                 const int startF = f(3);
                 const int endF = f(5 + static_cast<int>(std::lround(charge * 3.0f)));
                 return TriggerCommand::MakeSlopeFeedback(1, 9, startF, endF);
             }
-            // Instant high-pressure water push break
-            return TriggerCommand::MakeWeapon(2, 6, f(6));
+            return TriggerCommand::MakeWeapon(2, 5, f(6));
 
         case VigorCategory::Charge:
             if (holding) {
-                // Progressive kinetic lock-on spring tension
                 const int startF = f(3 + static_cast<int>(std::lround(charge * 2.0f)));
                 const int endF = f(6 + static_cast<int>(std::lround(charge * 2.0f)));
                 return TriggerCommand::MakeSlopeFeedback(1, 8, startF, endF);
             }
-            return TriggerCommand::MakeWeapon(2, 6, f(5));
+            return TriggerCommand::MakeWeapon(2, 5, f(5));
 
         case VigorCategory::ReturnToSender:
             if (holding) {
-                // Sustained magnetic shield field resistance
                 const int str = f(5 + (charge > 0.6f ? 1 : 0));
                 return TriggerCommand::MakeFeedback(2, str);
             }
@@ -402,9 +452,12 @@ TriggerCommand BuildVigorTrigger(const GameStateSnapshot& st, const ModConfig& c
                 const int wall = f(4 + static_cast<int>(std::lround(charge * 3.0f)));
                 return TriggerCommand::MakeMultiPosFeedback({0, 1, 2, wall, wall, wall, 2, 1, 0, 0});
             }
-            return TriggerCommand::MakeWeapon(2, 5, f(5));
+            return TriggerCommand::MakeWeapon(2, 4, f(5));
 
         case VigorCategory::PeepingTom:
+            if (holding) {
+                return TriggerCommand::MakeFeedback(2, f(3));
+            }
             return TriggerCommand::MakeFeedback(3, f(2));
 
         case VigorCategory::GenericVigor:

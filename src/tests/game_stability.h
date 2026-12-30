@@ -105,5 +105,23 @@ void TestGameStability() {
     CHECK(!patterns::ReadField(obj, 0xC0, value)); // Reflection parent scan.
     CHECK(!patterns::ReadField(obj, SIZE_MAX, value));
     CHECK(!patterns::ReadField(nullptr, 0, value));
+    // Protection changes after a successful read must not consume the guard.
+    CHECK(patterns::ReadField(obj, 0x4C, value));
+    CHECK(VirtualProtect(memory, page, PAGE_READWRITE | PAGE_GUARD, &oldProtection) != FALSE);
+    CHECK(!patterns::IsMemoryReadable(obj, sizeof(value)));
+    CHECK(!patterns::ReadField(obj, 0x4C, value));
+    MEMORY_BASIC_INFORMATION mbi{};
+    CHECK(VirtualQuery(memory, &mbi, sizeof(mbi)) != 0 && (mbi.Protect & PAGE_GUARD) != 0);
     CHECK(VirtualFree(memory, 0, MEM_RELEASE) != FALSE);
+
+    hooks::capture::SaltsThreshold threshold;
+    CHECK(!threshold.Observe(true, 3, 10));
+    CHECK(!threshold.Observe(false, 0, 10) && !threshold.enough);
+    CHECK(!threshold.Observe(true, 12, 10)); // re-establish a valid baseline
+    CHECK(!threshold.Observe(true, 3, 10));
+    CHECK(!threshold.Observe(true, 3, 2)); // different cast mode
+    CHECK(!threshold.Observe(true, 3, 10));
+    CHECK(threshold.Observe(true, 10, 10));
+    CHECK(!threshold.Observe(true, 11, 10));
+    CHECK(!threshold.Observe(false, 0, 10) && threshold.enough);
 }

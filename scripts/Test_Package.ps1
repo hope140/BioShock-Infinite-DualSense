@@ -137,6 +137,25 @@ try {
     }
     Write-Host "[PASS] ZIP digest, single root and $($files.Count) expected entries."
 
+    # Keep the player-facing reference in sync with the exact shipped template.
+    $defaults = @{}
+    foreach ($line in [IO.File]::ReadAllLines((Join-Path $package 'config\bsi_dualsense.ini'))) {
+        if ($line -cmatch '^(\w+)\s*=\s*(\S+)\s*$') {
+            $defaults.Add($Matches[1], $Matches[2])
+        }
+    }
+    $documented = @{}
+    foreach ($line in [IO.File]::ReadAllLines((Join-Path $package 'docs\CONFIGURATION.md'))) {
+        if ($line -cmatch '^\| `(\w+)` \| `([^`]+)` \|') {
+            $documented.Add($Matches[1], $Matches[2])
+        }
+    }
+    if (!$defaults.Count -or $defaults.Count -ne $documented.Count) { throw 'Documented configuration key count mismatch.' }
+    foreach ($key in $defaults.Keys) {
+        if ($defaults[$key] -cne $documented[$key]) { throw "Wrong documented default for $key." }
+    }
+    Write-Host "[PASS] All $($defaults.Count) documented defaults match the package."
+
     $verify = Join-Path $package 'scripts\verify.ps1'
     & $verify
     . (Join-Path $package 'scripts\steam_paths.ps1')

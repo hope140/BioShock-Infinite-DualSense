@@ -46,6 +46,7 @@ ID3D11Device* g_d3dDevice = nullptr;
 ID3D11DeviceContext* g_d3dContext = nullptr;
 IDXGISwapChain* g_swapChain = nullptr;
 ID3D11RenderTargetView* g_mainRtv = nullptr;
+D3D_FEATURE_LEVEL g_d3dFeatureLevel = D3D_FEATURE_LEVEL_11_0;
 UINT g_resizeWidth = 0;
 UINT g_resizeHeight = 0;
 bool g_closeRequested = false;
@@ -86,17 +87,18 @@ bool CreateDeviceD3D(HWND hWnd) {
     sd.Windowed = TRUE;
     sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
 
-    D3D_FEATURE_LEVEL level{};
+    D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
     const D3D_FEATURE_LEVEL levels[2] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
     HRESULT hr = D3D11CreateDeviceAndSwapChain(
         nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, 2,
         D3D11_SDK_VERSION, &sd, &g_swapChain, &g_d3dDevice, &level, &g_d3dContext);
-    if (hr == DXGI_ERROR_UNSUPPORTED) {
+    if (FAILED(hr)) {
         hr = D3D11CreateDeviceAndSwapChain(
             nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, 2,
             D3D11_SDK_VERSION, &sd, &g_swapChain, &g_d3dDevice, &level, &g_d3dContext);
     }
     if (FAILED(hr)) return false;
+    g_d3dFeatureLevel = level;
     CreateRenderTarget();
     return true;
 }
@@ -217,17 +219,54 @@ void ApplyPlayStationTheme(float dpiScale) {
     }
 }
 
-void LoadChineseFonts(float dpiScale) {
+void LoadChineseFonts(float dpiScale, const std::string& extraUtf8 = {}) {
     ImGuiIO& io = ImGui::GetIO();
-    const ImWchar* zhRanges = io.Fonts->GetGlyphRangesChineseFull();
+    io.Fonts->Flags |= ImFontAtlasFlags_NoPowerOfTwoHeight;
 
-    auto tryLoad = [&](const char* path, float sz) -> ImFont* {
+    // Persistent storage for custom glyph ranges (ImGui reads these pointers during Build()).
+    // Using ChineseSimplifiedCommon (~2,500 chars) + every UI/domain character + runtime paths
+    // keeps the 3-weight atlas compact (~15-35 MB) across 100%-250% DPI instead of overflowing
+    // D3D11's 16384px texture limit (which happened at >=125% DPI with 3x ChineseFull + 2x oversample).
+    static ImVector<ImWchar> uiRanges;
+    static ImVector<ImWchar> titleRanges;
+    uiRanges.clear();
+    titleRanges.clear();
+
+    {
+        ImFontGlyphRangesBuilder builder;
+        builder.AddRanges(io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
+        static const ImWchar extraPunct[] = {
+            0x2190, 0x2199, // arrows
+            0x2248, 0x2248, // approx
+            0x2713, 0x2714, // checkmarks
+            0,
+        };
+        builder.AddRanges(extraPunct);
+        // Every CJK character used across src/gui & src/common outside ImGui's 2,500-char common table,
+        // plus common controller/haptics/game-UI terminology.
+        builder.AddText(
+            "刹咔嗒屏崩弩扳抑拟氛浏溃溢狙瞄署账蹬辑阈阱霰频馈魅"
+            "轨盐盾钩乌鸦匣栓筒槽谐振阻尼包络瞬态削波噪漂移校准耦合异步驻留滚轮悬停静音端点削减衰减");
+        if (!extraUtf8.empty()) {
+            builder.AddText(extraUtf8.c_str());
+        }
+        builder.BuildRanges(&uiRanges);
+    }
+    {
+        ImFontGlyphRangesBuilder tb;
+        tb.AddRanges(io.Fonts->GetGlyphRangesDefault());
+        tb.AddText("DualSense 启动与部署 设备诊断 参数调优 实时调试与遥测 日志与测试 生化奇兵：无限 增强控制中心");
+        tb.BuildRanges(&titleRanges);
+    }
+
+    auto tryLoad = [&](const char* path, float sz, const ImWchar* ranges) -> ImFont* {
         if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) return nullptr;
         ImFontConfig cfg{};
-        cfg.OversampleH = 2;
+        // OversampleH=1 + PixelSnapH keeps CJK strokes crisp while halving atlas area at HiDPI.
+        cfg.OversampleH = 1;
         cfg.OversampleV = 1;
         cfg.PixelSnapH = true;
-        return io.Fonts->AddFontFromFileTTF(path, std::round(sz * dpiScale), &cfg, zhRanges);
+        return io.Fonts->AddFontFromFileTTF(path, std::round(sz * dpiScale), &cfg, ranges);
     };
 
     const char* regularCandidates[] = {
@@ -243,23 +282,53 @@ void LoadChineseFonts(float dpiScale) {
         "C:\\Windows\\Fonts\\simhei.ttf",
     };
 
-    for (const char* p : regularCandidates) {
-        g_fontRegular = tryLoad(p, 17.5f);
-        if (g_fontRegular) break;
-    }
-    for (const char* p : boldCandidates) {
-        g_fontBold = tryLoad(p, 18.0f);
-        if (g_fontBold) break;
-    }
-    for (const char* p : boldCandidates) {
-        g_fontTitle = tryLoad(p, 24.0f);
-        if (g_fontTitle) break;
-    }
+    const int maxTexDim = (g_d3dFeatureLevel >= D3D_FEATURE_LEVEL_11_0) ? 16384 : 8192;
+    auto buildAtlasFits = [&]() -> bool {
+        if (!io.Fonts->Build()) return false;
+        if (io.Fonts->TexWidth <= 0 || io.Fonts->TexHeight <= 0) return false;
+        if (io.Fonts->TexWidth > maxTexDim || io.Fonts->TexHeight > maxTexDim) return false;
+        const uint64_t rgbaBytes = static_cast<uint64_t>(io.Fonts->TexWidth) *
+                                   static_cast<uint64_t>(io.Fonts->TexHeight) * 4ull;
+        return rgbaBytes <= (128ull * 1024ull * 1024ull);
+    };
 
-    if (!g_fontRegular) g_fontRegular = io.Fonts->AddFontDefault();
-    if (!g_fontBold) g_fontBold = g_fontRegular;
-    if (!g_fontTitle) g_fontTitle = g_fontBold;
-    io.FontDefault = g_fontRegular;
+    auto loadSet = [&](bool singleWeight) {
+        io.Fonts->Clear();
+        g_fontRegular = nullptr;
+        g_fontBold = nullptr;
+        g_fontTitle = nullptr;
+        for (const char* p : regularCandidates) {
+            g_fontRegular = tryLoad(p, 17.5f, uiRanges.Data);
+            if (g_fontRegular) break;
+        }
+        if (!singleWeight) {
+            for (const char* p : boldCandidates) {
+                g_fontBold = tryLoad(p, 18.0f, uiRanges.Data);
+                if (g_fontBold) break;
+            }
+            for (const char* p : boldCandidates) {
+                g_fontTitle = tryLoad(p, 24.0f, titleRanges.Data);
+                if (g_fontTitle) break;
+            }
+        }
+        if (!g_fontRegular) g_fontRegular = io.Fonts->AddFontDefault();
+        if (!g_fontBold) g_fontBold = g_fontRegular;
+        if (!g_fontTitle) g_fontTitle = g_fontBold;
+        io.FontDefault = g_fontRegular;
+    };
+
+    loadSet(false);
+    if (!buildAtlasFits()) {
+        loadSet(true);
+        if (!buildAtlasFits()) {
+            io.Fonts->Clear();
+            g_fontRegular = io.Fonts->AddFontDefault();
+            g_fontBold = g_fontRegular;
+            g_fontTitle = g_fontRegular;
+            io.FontDefault = g_fontRegular;
+            io.Fonts->Build();
+        }
+    }
 }
 
 void PushBold() { if (g_fontBold) ImGui::PushFont(g_fontBold); }
@@ -1170,12 +1239,7 @@ void DrawConfigTab(AppState& app) {
     }
     bool changed = false;
 
-    auto approx = [](float a, float b) { return std::fabs(a - b) < 0.02f; };
-    const int activePreset =
-        (approx(app.cfg.masterIntensity, 0.60f) && app.cfg.maxTriggerForce == 5) ? 0 :
-        (approx(app.cfg.masterIntensity, 0.78f) && app.cfg.maxTriggerForce == 7 && app.cfg.lightbarBrightness == 165) ? 1 :
-        (approx(app.cfg.masterIntensity, 1.15f) && app.cfg.maxTriggerForce == 8) ? 2 :
-        (approx(app.cfg.masterIntensity, 0.72f) && app.cfg.maxTriggerForce == 6 && app.cfg.lightbarBrightness == 80) ? 3 : -1;
+    const int activePreset = bsi_ds::DetectFeelPreset(app.cfg);
 
     const bool paired = ImGui::GetContentRegionAvail().x >= S(865);
     const char* sections[] = {"常用设置", "触觉与环境", "高级设置"};
@@ -1200,7 +1264,14 @@ void DrawConfigTab(AppState& app) {
         if (ImGui::BeginTable("PresetGrid", paired ? 4 : 2, ImGuiTableFlags_SizingStretchSame)) {
             ImGui::TableNextRow();
 
-            auto presetCard = [&](int idx, const char* name, const char* desc, auto applyFn) {
+            auto presetCard = [&](int idx, const char* name) {
+                auto preset = app.cfg;
+                bsi_ds::ApplyFeelPreset(preset, idx);
+                char desc[80] = "按下方滑块自由微调";
+                if (idx < 3) {
+                    std::snprintf(desc, sizeof(desc), "%.2f · 上限 %d · 脚步 %d%%",
+                                  preset.masterIntensity, preset.maxTriggerForce, preset.footstepGain);
+                }
                 if (!paired && idx == 2) ImGui::TableNextRow();
                 ImGui::TableSetColumnIndex(paired ? idx : idx % 2);
                 const bool isSel = (activePreset == idx);
@@ -1210,42 +1281,20 @@ void DrawConfigTab(AppState& app) {
                 char label[128];
                 std::snprintf(label, sizeof(label), "%s%s\n%s", name, isSel ? " [当前]" : "", desc);
                 if (ImGui::Button(label, ImVec2(-1.0f, S(54.0f)))) {
-                    applyFn();
-                    changed = true;
+                    if (idx < 3) {
+                        app.cfg = preset;
+                        changed = true;
+                    } else {
+                        app.SetToast("当前可直接在下方或「触觉与环境」中微调各项强度。", false);
+                    }
                 }
                 ImGui::PopStyleColor(3);
             };
 
-            presetCard(0, "轻松舒适", "0.60   /   上限 5", [&]() {
-                app.cfg.masterIntensity = 0.60f;
-                app.cfg.weaponTriggerIntensity = 0.75f;
-                app.cfg.vigorTriggerIntensity = 0.75f;
-                app.cfg.hapticsIntensity = 0.75f;
-                app.cfg.maxTriggerForce = 5;
-            });
-            presetCard(1, "均衡推荐", "0.78   /   上限 7", [&]() {
-                app.cfg.masterIntensity = 0.78f;
-                app.cfg.weaponTriggerIntensity = 0.85f;
-                app.cfg.vigorTriggerIntensity = 0.85f;
-                app.cfg.hapticsIntensity = 0.85f;
-                app.cfg.maxTriggerForce = 7;
-                app.cfg.lightbarBrightness = 165;
-            });
-            presetCard(2, "硬核强反馈", "1.15   /   上限 8", [&]() {
-                app.cfg.masterIntensity = 1.15f;
-                app.cfg.weaponTriggerIntensity = 1.10f;
-                app.cfg.vigorTriggerIntensity = 1.10f;
-                app.cfg.hapticsIntensity = 1.15f;
-                app.cfg.maxTriggerForce = 8;
-            });
-            presetCard(3, "蓝牙省电", "0.72   /   上限 6", [&]() {
-                app.cfg.masterIntensity = 0.72f;
-                app.cfg.maxTriggerForce = 6;
-                app.cfg.lightbarBrightness = 80;
-                app.cfg.hapticsMode = bsi_ds::HapticsMode::Auto;
-                app.cfg.usbAudioHaptics = bsi_ds::UsbAudioHapticsMode::Auto;
-            });
-
+            presetCard(0, "轻柔舒适");
+            presetCard(1, "原生沉浸 (推荐)");
+            presetCard(2, "强烈冲击");
+            presetCard(3, "自定义");
             ImGui::EndTable();
         }
         ImGui::EndChild();
@@ -1316,8 +1365,15 @@ void DrawConfigTab(AppState& app) {
             ImGui::PopItemWidth();
             changed |= ImGui::Checkbox("DualSense -> XInput 输入桥接", &app.cfg.enableDualSenseXInputBridge);
             changed |= ImGui::Checkbox("按下触摸板同时映射为 Back 键", &app.cfg.touchpadClickAsBack);
+            changed |= ImGui::Checkbox("触摸板左右半区分别映射 Back / Start", &app.cfg.touchpadSplitClick);
+            changed |= ImGui::Checkbox("启用手柄扬声器微音效 (USB, 耳机用户默认关)", &app.cfg.enableControllerSpeaker);
+            if (app.cfg.enableControllerSpeaker) {
+                ImGui::PushItemWidth(-S(155.0f));
+                changed |= ImGui::SliderInt("扬声器微音效音量", &app.cfg.controllerSpeakerGain, 0, 100, "%d%%");
+                ImGui::PopItemWidth();
+            }
             changed |= ImGui::Checkbox("抑制重复的 XInput 震动", &app.cfg.suppressVanillaRumble);
-            changed |= ImGui::Checkbox("启用 Player LED 护盾/低血量指示灯", &app.cfg.enablePlayerLed);
+            changed |= ImGui::Checkbox("启用 Player LED 护盾/血量 5 级指示灯", &app.cfg.enablePlayerLed);
             ImGui::BeginDisabled(!app.deployStatus.gameDirValid);
             changed |= ImGui::Checkbox("0 号 XInput 确认为所选 DualSense", &app.cfg.nativeSlotIsDualSense);
             ImGui::EndDisabled();
@@ -1357,8 +1413,10 @@ void DrawConfigTab(AppState& app) {
             changed |= ImGui::Checkbox("启用 Mod 总开关", &app.cfg.enabled);
             ImGui::SameLine(0, S(16.0f));
             changed |= ImGui::Checkbox("启用崩溃看门狗", &app.cfg.enableWatchdog);
-            changed |= ImGui::Checkbox("实验性近战命中与挥空检测", &app.cfg.enableDetailedMelee);
-            ImGui::TextWrapped("默认关闭。启用后重启游戏生效，部分关卡可能卡顿。");
+            changed |= ImGui::Checkbox("近战命中与挥空检测（静态启动挂钩，默认开启）", &app.cfg.enableDetailedMelee);
+            ImGui::TextWrapped("启动时静态挂钩，无局内卡顿，精准区分天钩命中与挥空。");
+            changed |= ImGui::Checkbox("启用诊断追踪 (材质/受击方向/扳机读数)", &app.cfg.enableDiagnosticTrace);
+            ImGui::TextWrapped("写入异步日志文件，不阻塞 180Hz 游戏主线程，方便晚间实机微调。");
             if (app.deployStatus.portablePackage) ImGui::TextDisabled("发行包模板只读，保存目标为游戏目录。");
             else ImGui::Checkbox("保存时同步写入项目模板 config\\", &app.syncConfigToRepoTemplate);
             ImGui::EndChild();
@@ -1496,6 +1554,35 @@ void DrawRealtimeDebugTab(AppState& app) {
     }
     ImGui::EndChild();
 
+    // Windows DualSense Audio Volume Warning Banner (critical for headphone users!)
+    {
+        const uint8_t epVol = (yielded && app.controller.HasLiveTelemetry())
+            ? app.controller.Telemetry().audioEndpointVolume
+            : app.controller.OfflineAudioVolumePercent();
+        const bool epMuted = (yielded && app.controller.HasLiveTelemetry())
+            ? (app.controller.Telemetry().audioEndpointMuted != 0)
+            : app.controller.OfflineAudioMuted();
+        if (epMuted || (epVol <= 100 && epVol < 80)) {
+            ImGui::Spacing();
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.32f, 0.16f, 0.06f, 0.92f));
+            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.95f, 0.56f, 0.18f, 0.95f));
+            BeginPanel("AudioVolumeWarn");
+            PushBold();
+            if (epMuted || epVol == 0) {
+                ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.36f, 1.0f),
+                    "提示：Windows 中 DualSense 音频端点已静音或音量过低，四声道触觉已暂停。");
+            } else {
+                ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.42f, 1.0f),
+                    "提示：Windows 中 DualSense 音频端点音量仅 %u%%，可能影响握把触感",
+                    static_cast<unsigned>(epVol));
+            }
+            PopBold();
+            ImGui::TextWrapped("端点音量会影响握把触感。请先确认耳机连接与播放设备，再从低音量逐步调整。");
+            ImGui::EndChild();
+            ImGui::PopStyleColor(2);
+        }
+    }
+
     ImGui::Spacing();
 
     // 2. Side-by-side L2 & R2 Trigger Curve Monitors
@@ -1515,6 +1602,56 @@ void DrawRealtimeDebugTab(AppState& app) {
     }
 
     ImGui::Spacing();
+
+    // 2b. Offline showcase and A/B comparison with the V1.0 baseline.
+    if (!yielded) {
+        BeginPanel("ShowcasePanel");
+        DrawSectionTitle("45 秒手感演示与 A/B 对比");
+        const bool running = app.controller.IsShowcaseRunning();
+        ImGui::BeginDisabled(!app.cfg.enabled);
+        if (running) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.68f, 0.22f, 0.18f, 1.0f));
+            if (ImGui::Button("停止演示并复位", ImVec2(S(155.0f), S(32.0f)))) {
+                app.controller.StopShowcase();
+            }
+            ImGui::PopStyleColor();
+        } else {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.13f, 0.48f, 0.86f, 1.0f));
+            if (ImGui::Button("开始 45 秒完整演示", ImVec2(S(165.0f), S(32.0f)))) {
+                app.controller.StartShowcase(-1, false);
+            }
+            ImGui::PopStyleColor();
+        }
+        ImGui::SameLine(0, S(8.0f));
+        if (ImGui::Button("A/B 参数对比  V" BSI_VERSION, ImVec2(S(190.0f), S(32.0f)))) {
+            app.controller.StartShowcase(-1, true);
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("前 6 秒模拟 V1.0 参数，后 6 秒使用当前设置。两段都使用新版合成器，遵守当前力度上限。");
+        if (ImGui::GetContentRegionAvail().x > S(660)) ImGui::SameLine(0, S(12.0f));
+        static int selectedChapter = 0;
+        static constexpr const char* kChapterNames[] = {
+            "1. 脚步与 5 种材质", "2. 雨滴与环境", "3. 枪械/低弹/换弹",
+            "4. 异能蓄力与灯条", "5. 近战与天轨刹车", "6. 360° 受击与混音", "7. 护盾与复位"
+        };
+        ImGui::SetNextItemWidth(S(180.0f));
+        ImGui::Combo("##ShowcaseChapter", &selectedChapter, kChapterNames, IM_ARRAYSIZE(kChapterNames));
+        ImGui::SameLine(0, S(6.0f));
+        if (ImGui::Button("单章重播", ImVec2(S(88.0f), S(32.0f)))) {
+            app.controller.StartShowcase(selectedChapter, false);
+        }
+        ImGui::EndDisabled();
+
+        if (running || !app.controller.ShowcaseStatusText().empty()) {
+            ImGui::Spacing();
+            const std::string status = app.controller.ShowcaseStatusText();
+            ImGui::ProgressBar(app.controller.ShowcaseProgress(), ImVec2(-1.0f, S(19.0f)), status.c_str());
+        } else {
+            ImGui::TextDisabled("无需启动游戏：自动串联脚步材质、雨滴、低弹提示、换弹、异能、天轨刹车与 360° 受击。");
+        }
+        ImGui::EndChild();
+        ImGui::Spacing();
+    }
 
     // 3. Bottom Dual-Column Studio (Offline Sandbox vs Live In-Game Telemetry)
     if (ImGui::BeginTable("DebugBottomTbl", paired ? 2 : 1, ImGuiTableFlags_SizingStretchSame)) {
@@ -1700,9 +1837,33 @@ void DrawRealtimeDebugTab(AppState& app) {
 
             ImGui::Checkbox("模拟天轨滑行连续震动", &sb.onSkyline);
             if (sb.onSkyline) {
-                ImGui::SameLine(0, S(12.0f));
-                ImGui::SetNextItemWidth(-S(10.0f));
-                ImGui::SliderFloat("##SkySpd", &sb.skylineSpeedUu, 150.0f, 1200.0f, "速度 %.0f UU/s");
+                ImGui::PushItemWidth(-S(110.0f));
+                ImGui::SliderFloat("天轨滑行速度", &sb.skylineSpeedUu, 150.0f, 1200.0f, "%.0f UU/s");
+                ImGui::SliderFloat("天轨刹车力度 (L2)", &sb.skylineBrake, 0.0f, 1.0f, "%.2f");
+                ImGui::PopItemWidth();
+            }
+            {
+                static constexpr const char* kSurfaceNames[] = {
+                    "默认 (Default)", "石板 (Stone)", "木板 (Wood)", "金属 (Metal)", "地毯 (Carpet)",
+                    "泥土 (Dirt)", "草地 (Grass)", "碎石 (Gravel)", "浅水 (Water)", "楼梯 (Stairs)"
+                };
+                int sIdx = static_cast<int>(sb.surface);
+                if (sIdx < 0 || sIdx >= IM_ARRAYSIZE(kSurfaceNames)) sIdx = 0;
+                ImGui::PushItemWidth(-S(110.0f));
+                if (ImGui::Combo("地面材质试机", &sIdx, kSurfaceNames, IM_ARRAYSIZE(kSurfaceNames))) {
+                    sb.surface = static_cast<bsi_ds::SurfaceMaterial>(sIdx);
+                }
+                auto percent = [](const char* label, float& fraction, int minimum) {
+                    int value = static_cast<int>(std::lround(fraction * 100.0f));
+                    if (ImGui::SliderInt(label, &value, minimum, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp))
+                        fraction = value * 0.01f;
+                };
+                percent("模拟雨滴密度", sb.rainLevel, 0);
+                percent("模拟生命值", sb.healthFrac, 10);
+                ImGui::PopItemWidth();
+                ImGui::Checkbox("护盾已碎", &sb.shieldBroken);
+                ImGui::SameLine(0, S(8.0f));
+                ImGui::Checkbox("护盾充能中", &sb.shieldRecharging);
             }
             ImGui::Checkbox("自定义测试灯条颜色", &sb.customLightbar);
             if (sb.customLightbar) {
@@ -1745,6 +1906,21 @@ void DrawRealtimeDebugTab(AppState& app) {
                 cellBtn(0, "重伤受击冲击", bsi_ds::GameEventType::DamageTaken, 0.65f);
                 cellBtn(1, "高空重落地", bsi_ds::GameEventType::GroundLanding, 0.85f);
                 cellBtn(2, "上轨咔嗒锁止", bsi_ds::GameEventType::SkylineAttach);
+
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                if (ImGui::Button("当前材质脚步", ImVec2(-1.0f, S(33.0f)))) {
+                    static int sFootSide = 0;
+                    app.controller.QueueTestEvent(bsi_ds::GameEventType::Footstep,
+                        bsi_ds::FootstepAtSpeed(240.0f).strength, 1.0f, (sFootSide++ & 1), sb.surface);
+                }
+                ImGui::TableSetColumnIndex(1);
+                if (ImGui::Button("背后双拍受击", ImVec2(-1.0f, S(33.0f)))) {
+                    app.controller.QueueTestEvent(bsi_ds::GameEventType::DamageTaken,
+                        0.60f, 0.0f, 0, sb.surface, bsi_ds::DamageKind::Melee, 0.0f, -1.0f);
+                }
+                cellBtn(2, "陷阱就绪", bsi_ds::GameEventType::VigorTrapArmed);
+                cellBtn(0, "盐值恢复就绪", bsi_ds::GameEventType::SaltsReady);
                 ImGui::EndTable();
             }
             ImGui::EndDisabled();
@@ -2024,6 +2200,14 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nShowCm
     const int dpiX = screenDc ? GetDeviceCaps(screenDc, LOGPIXELSX) : 96;
     if (screenDc) ReleaseDC(nullptr, screenDc);
     g_dpiScale = std::clamp(static_cast<float>(dpiX) / 96.0f, 1.0f, 2.5f);
+    if (smokeTest && lpCmdLine) {
+        if (const wchar_t* dpiArg = wcsstr(lpCmdLine, L"--dpi-scale=")) {
+            const float forced = static_cast<float>(_wtof(dpiArg + 12));
+            if (forced >= 0.75f && forced <= 3.0f) {
+                g_dpiScale = std::clamp(forced, 1.0f, 2.5f);
+            }
+        }
+    }
 
     RECT workArea{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
@@ -2062,21 +2246,28 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nShowCm
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
 
     ApplyPlayStationTheme(g_dpiScale);
-    LoadChineseFonts(g_dpiScale);
+
+    AppState app{};
+    app.projectRoot = bsi_gui::ResolveProjectRoot();
+    std::string extraFontUtf8 = bsi_gui::WideToUtf8(app.projectRoot);
+    if (!smokeTest) {
+        app.gameBinDir = bsi_gui::DetectGameBinDir();
+        app.dsxExePath = bsi_gui::DetectDsxExePath();
+        app.logPath = bsi_gui::GetDefaultLogPath();
+        extraFontUtf8 += bsi_gui::WideToUtf8(app.gameBinDir);
+        extraFontUtf8 += bsi_gui::WideToUtf8(app.dsxExePath);
+        extraFontUtf8 += bsi_gui::WideToUtf8(app.logPath);
+    }
+    LoadChineseFonts(g_dpiScale, extraFontUtf8);
 
     ImGui_ImplWin32_Init(hwnd);
     ImGui_ImplDX11_Init(g_d3dDevice, g_d3dContext);
 
-    AppState app{};
-    app.projectRoot = bsi_gui::ResolveProjectRoot();
     if (smokeTest) {
         app.deployStatus = bsi_gui::InspectDeployStatus({}, app.projectRoot);
         app.logAutoRefresh = false;
         app.RefreshConfigFromDisk();
     } else {
-        app.gameBinDir = bsi_gui::DetectGameBinDir();
-        app.dsxExePath = bsi_gui::DetectDsxExePath();
-        app.logPath = bsi_gui::GetDefaultLogPath();
         app.SyncPathBuffers();
         app.RefreshEnvironment();
         app.RefreshConfigFromDisk();

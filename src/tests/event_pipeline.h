@@ -61,6 +61,9 @@ void TestEventPipeline() {
     for (bool reverse : {true, false}) {
         batch = {ambient, shot};
         if (reverse) std::reverse(batch.begin(), batch.end());
+        auto audio = batch;
+        CHECK(NormalizeEventBatchForAudio(audio) == 1);
+        CHECK(audio.size() == 1 && render(audio) == clean);
         CHECK(NormalizeEventBatch(batch) == 1);
         CHECK(batch.size() == 1 && batch[0].type == WeaponFired);
         CHECK(render(batch) == clean);
@@ -72,6 +75,51 @@ void TestEventPipeline() {
     CHECK(NormalizeEventBatch(batch) == 0 && batch.size() == 2);
     batch = {{MeleeSwing, 1000}, {MeleeMiss, 1000}, {MeleeHit, 1000}, ambient};
     CHECK(NormalizeEventBatch(batch) == 3 && batch.size() == 1 && batch.front().type == MeleeMiss);
+
+    // Both preview and game keep motion on the PCM path. A real stop must
+    // survive combat, and the background should recover after 180 ms.
+    FeedbackPipeline pipeline;
+    batch = {ambient, shot, {Footstep, 1000}, {AmbientStop, 1000}};
+    pipeline.Prepare(batch, cfg, immersion::Mode::Gameplay, 1000, 1.f);
+    CHECK(pipeline.AudioEvents().size() == 3 && pipeline.AudioEvents().back().type == AmbientStop);
+    CHECK(batch.size() == 2 && batch.front().type == WeaponFired);
+    const float ducked = pipeline.Levels().rain;
+    batch.clear();
+    pipeline.Prepare(batch, cfg, immersion::Mode::Gameplay, 1179, 1.f);
+    CHECK(ducked > 0 && pipeline.Levels().rain == ducked);
+    pipeline.Prepare(batch, cfg, immersion::Mode::Gameplay, 1180, 1.f);
+    CHECK(pipeline.Levels().rain > ducked * 3);
+    batch = {shot, {MenuConfirm, 1200}};
+    pipeline.Prepare(batch, cfg, immersion::Mode::Menu, 1200, 1.f);
+    CHECK(pipeline.AudioEvents().size() == 1 && pipeline.AudioEvents()[0].type == MenuConfirm);
+    CHECK(pipeline.Levels().rain == 0);
+
+    for (auto type : {ShieldBreak, MeleeExecution}) {
+        auto current = state;
+        FeedbackEngine switching(cfg);
+        switching.Tick(current, {shot}, 1000, true, caps, frame);
+        switching.Tick(current, {{type, 1008}}, 1008, false, caps, frame);
+        CHECK(!frame.hasHapticPulse);
+        current.weapon = WeaponCategory::Shotgun;
+        ++current.weaponGeneration;
+        switching.Tick(current, {}, 1016, false, caps, frame);
+        CHECK(!frame.hasHapticPulse);
+        switching.Tick(current, {}, 1024, false, caps, frame);
+        CHECK(frame.hasHapticPulse && frame.hapticEventMs == 1008 && frame.haptic.priority >= 90);
+        current.weapon = WeaponCategory::Pistol;
+        ++current.weaponGeneration;
+        switching.Tick(current, {{WeaponFired, 1050, current.weapon}}, 1050, false, caps, frame);
+        CHECK(!frame.hasHapticPulse); // swap cannot preempt an ongoing critical cue
+    }
+
+    auto ambientStrength = [&](int gain) {
+        auto local = cfg;
+        local.ambientHapticsGain = gain;
+        FeedbackEngine fallback(local);
+        fallback.Tick(state, {ambient}, 1000, true, MakeBtCaps(), frame);
+        return frame.hasHapticPulse ? frame.haptic.largeMotorLeft : 0;
+    };
+    CHECK(ambientStrength(0) == 0 && ambientStrength(45) > 0 && ambientStrength(45) < ambientStrength(100));
 
     // A higher priority event inside the 24 ms packet limit survives exactly once.
     FeedbackEngine critical(cfg);

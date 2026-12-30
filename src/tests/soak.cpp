@@ -1,5 +1,5 @@
 // Offline durability driver. No production backend, joystick, audio endpoint or network is opened.
-#include "common/event_queue.h"
+#include "common/feedback_pipeline.h"
 #include "common/feedback_engine.h"
 #include "common/logger.h"
 #include "common/weapon_catalog.h"
@@ -190,6 +190,7 @@ void Simulate(unsigned hours) {
     ModConfig cfg{};
     cfg.enablePlayerLed = true;
     FeedbackEngine engine(cfg);
+    FeedbackPipeline pipeline;
     GameEventQueue queue;
     std::vector<GameEvent> events;
     events.reserve(GameEventQueue::kCapacity);
@@ -278,7 +279,7 @@ void Simulate(unsigned hours) {
         }
         queue.Drain(events);
         Check(events.size() <= GameEventQueue::kCapacity && events.capacity() == capacity, "Queue exceeded bound");
-        NormalizeEventBatch(events);
+        pipeline.Prepare(events, cfg, suspended ? immersion::Mode::Silent : immersion::Mode::Gameplay, now);
         if (phase == 32000) {
             Check(events.size() == GameEventQueue::kCapacity && events.back().type == E::WeaponFired &&
                   events[events.size() - 2].type == E::ShieldBreak, "Critical backlog event lost");
@@ -305,8 +306,9 @@ void Simulate(unsigned hours) {
                 ++resumed;
             }
             const auto scale = cfg.masterIntensity * cfg.hapticsIntensity;
-            for (const auto& event : events) synth.TriggerEvent(event, scale);
             synth.UpdateContinuous(s, scale, now);
+            for (const auto& event : pipeline.AudioEvents())
+                synth.TriggerEvent(event, audio::EventIntensity(event.type, cfg));
         }
         wasSuspended = suspended;
         if (f.hasHapticPulse) {

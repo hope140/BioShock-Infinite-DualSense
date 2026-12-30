@@ -213,6 +213,7 @@ cl /nologo /MT /O2 /W4 /EHsc /std:c++20 /utf-8 /DWIN32 /DNOMINMAX /DNDEBUG ^
   src\game\patterns.cpp ^
   src\game\module_id.cpp ^
   src\gui\config_guard.cpp ^
+  src\gui\live_controller_session.cpp ^
   src\tests\test_suite.cpp ^
   /link /SUBSYSTEM:CONSOLE /OPT:REF /OPT:ICF "build\obj\program.res" "$BuildDir\minhook.lib" ws2_32.lib hid.lib setupapi.lib cfgmgr32.lib wintrust.lib crypt32.lib advapi32.lib user32.lib shell32.lib ole32.lib
 if errorlevel 1 exit /b 1

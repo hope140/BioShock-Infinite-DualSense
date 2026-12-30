@@ -38,16 +38,17 @@ struct ModConfig {
     bool nativeSlotIsDualSense = false; // Explicit association for a virtual XInput player 0.
     uint16_t dsxUdpPortOverride = 0; // 0 = auto read DSX_UDP_PortNumber.txt (fallback 6969)
 
-    // [Intensity]
-    float masterIntensity = 0.78f;
-    float weaponTriggerIntensity = 0.85f;
-    float vigorTriggerIntensity = 0.85f;
-    float hapticsIntensity = 0.85f;
-    int maxTriggerForce = 7; // 1..8 anti-fatigue cap
+    // [Intensity] — Defaults match the "Native Immersion (原生沉浸)" preset
+    float masterIntensity = 0.85f;
+    float weaponTriggerIntensity = 0.82f;
+    float vigorTriggerIntensity = 0.80f;
+    float hapticsIntensity = 0.80f;
+    int maxTriggerForce = 6; // 1..8 anti-fatigue cap
 
     // [Input]
     bool enableDualSenseXInputBridge = true;
     bool touchpadClickAsBack = true;
+    bool touchpadSplitClick = false; // Optional: left half=Back, right half=Start on physical click
     int stickDeadzone = 0; // 0..12000 (0 = game native deadzone)
 
     // [Features]
@@ -58,28 +59,39 @@ struct ModConfig {
     int lightbarBrightness = 165; // 0..255
     bool enablePlayerLed = false;
     bool enablePsButtonIcons = true;
-    bool enableDetailedMelee = false; // Optional observers, read once on hook installation.
+    bool enableDetailedMelee = true; // Static build-verified startup hooks (zero runtime SuspendThread).
     bool suppressVanillaRumble = true;
     bool translateAmbientRumble = true;
     HapticsMode hapticsMode = HapticsMode::Auto;
     UsbAudioHapticsMode usbAudioHaptics = UsbAudioHapticsMode::Auto;
     bool enableMenuHaptics = true;
-    int menuHapticsGain = 55;
+    int menuHapticsGain = 36;
     bool enableFootsteps = true;
-    int footstepGain = 48;
+    int footstepGain = 78;
     bool enableInteractions = true;
     int interactionGain = 60;
-    int ambientHapticsGain = 55;
+    int ambientHapticsGain = 46;
     bool enableRainHaptics = true;
-    int rainHapticsGain = 45;
+    int rainHapticsGain = 50;
     bool enableAudioHapticsSupplement = false;
-    int audioHapticsGain = 18; // 1..100
+    int audioHapticsGain = 28; // 1..100
+    bool enableControllerSpeaker = false; // Optional: isolated ch0/ch1 USB speaker mechanical accents
+    int controllerSpeakerGain = 35; // 0..100
+    bool enableDiagnosticTrace = false; // Optional debug trace for surfaces/triggers/damage
 
     // Helpers
     int scaleTriggerForce(int baseForce, bool isWeapon) const;
     int scaleHapticIntensity(int baseIntensity) const;
     bool operator==(const ModConfig&) const = default;
 };
+
+// Complete non-leaky feel presets:
+//   0 = Gentle Comfort (轻柔舒适)
+//   1 = Native Immersion (原生沉浸 · 推荐)
+//   2 = Strong Impact (强烈冲击)
+//   3 = Custom (自定义 — returned by DetectFeelPreset when parameters diverge)
+void ApplyFeelPreset(ModConfig& cfg, int presetIndex);
+int DetectFeelPreset(const ModConfig& cfg);
 
 const char* TransportModeToString(TransportMode mode);
 const char* HapticsModeToString(HapticsMode mode);

@@ -17,13 +17,14 @@ enum class TriggerSide : uint8_t {
 // Mirrors DSX v3 TriggerMode numeric IDs directly, and also maps cleanly to Direct HID.
 enum class TriggerEffectMode : uint8_t {
     Off = 20,
-    Feedback = 21,                  // params: [startPos 1..9, strength 1..8]
+    Feedback = 21,                  // params: [startPos 0..9, strength 1..8]
     Weapon = 22,                    // params: [startPos 2..7, endPos 3..8, strength 1..8]
-    Vibration = 23,                 // params: [startPos 1..9, amplitude 1..8, frequency 1..40]
+    Vibration = 23,                 // params: [startPos 0..9, amplitude 1..8, frequency 1..40]
     SlopeFeedback = 24,             // params: [startPos 1..8, endPos 2..9, startStr 1..8, endStr 1..8]
     MultiplePositionFeedback = 25,  // params: 10 zones [0..8]
     MultiplePositionVibration = 26, // params: [freq 1..40, 10 zones 0..8]
-    Bow = 14,                       // params: [start 0..8, end 0..8, force 0..8, snapForce 0..8]
+    Bow = 14,                       // params: [start 0..7, end s+1..8, force 1..8, snapForce 1..8]
+    Machine = 17,                   // params: [start 1..8, end s+1..9, ampA 1..7, ampB 1..7, freq 1..40, period 0..7]
 };
 
 struct TriggerCommand {
@@ -47,14 +48,16 @@ struct TriggerCommand {
         return c;
     }
     static TriggerCommand MakeFeedback(int startPos, int strength) {
+        if (strength <= 0) return MakeOff();
         TriggerCommand c;
         c.mode = TriggerEffectMode::Feedback;
         c.paramCount = 2;
-        c.params[0] = Clamp(startPos, 1, 9);
+        c.params[0] = Clamp(startPos, 0, 9);
         c.params[1] = Clamp(strength, 1, 8);
         return c;
     }
     static TriggerCommand MakeWeapon(int startPos, int endPos, int strength) {
+        if (strength <= 0) return MakeOff();
         TriggerCommand c;
         c.mode = TriggerEffectMode::Weapon;
         c.paramCount = 3;
@@ -66,15 +69,17 @@ struct TriggerCommand {
         return c;
     }
     static TriggerCommand MakeVibration(int startPos, int amplitude, int freqHz) {
+        if (amplitude <= 0) return MakeOff();
         TriggerCommand c;
         c.mode = TriggerEffectMode::Vibration;
         c.paramCount = 3;
-        c.params[0] = Clamp(startPos, 1, 9);
+        c.params[0] = Clamp(startPos, 0, 9);
         c.params[1] = Clamp(amplitude, 1, 8);
         c.params[2] = Clamp(freqHz, 1, 40);
         return c;
     }
     static TriggerCommand MakeSlopeFeedback(int startPos, int endPos, int startStr, int endStr) {
+        if (startStr <= 0 && endStr <= 0) return MakeOff();
         TriggerCommand c;
         c.mode = TriggerEffectMode::SlopeFeedback;
         c.paramCount = 4;
@@ -87,18 +92,54 @@ struct TriggerCommand {
         return c;
     }
     static TriggerCommand MakeMultiPosFeedback(const std::array<int, 10>& zones) {
+        bool any = false;
         TriggerCommand c;
         c.mode = TriggerEffectMode::MultiplePositionFeedback;
         c.paramCount = 10;
-        for (int i = 0; i < 10; ++i) c.params[i] = Clamp(zones[i], 0, 8);
-        return c;
+        for (int i = 0; i < 10; ++i) {
+            c.params[i] = Clamp(zones[i], 0, 8);
+            if (c.params[i] > 0) any = true;
+        }
+        return any ? c : MakeOff();
     }
     static TriggerCommand MakeMultiPosVibration(int freqHz, const std::array<int, 10>& zones) {
+        bool any = false;
         TriggerCommand c;
         c.mode = TriggerEffectMode::MultiplePositionVibration;
         c.paramCount = 11;
         c.params[0] = Clamp(freqHz, 1, 40);
-        for (int i = 0; i < 10; ++i) c.params[1 + i] = Clamp(zones[i], 0, 8);
+        for (int i = 0; i < 10; ++i) {
+            c.params[1 + i] = Clamp(zones[i], 0, 8);
+            if (c.params[1 + i] > 0) any = true;
+        }
+        return any ? c : MakeOff();
+    }
+    static TriggerCommand MakeBow(int startPos, int endPos, int force, int snapForce) {
+        if (force <= 0 && snapForce <= 0) return MakeOff();
+        TriggerCommand c;
+        c.mode = TriggerEffectMode::Bow;
+        c.paramCount = 4;
+        const int s = Clamp(startPos, 0, 7);
+        const int e = Clamp(endPos, s + 1, 8);
+        c.params[0] = s;
+        c.params[1] = e;
+        c.params[2] = Clamp(force, 1, 8);
+        c.params[3] = Clamp(snapForce, 1, 8);
+        return c;
+    }
+    static TriggerCommand MakeMachine(int startPos, int endPos, int ampA, int ampB, int freqHz, int period = 1) {
+        if (ampA <= 0 && ampB <= 0) return MakeOff();
+        TriggerCommand c;
+        c.mode = TriggerEffectMode::Machine;
+        c.paramCount = 6;
+        const int s = Clamp(startPos, 1, 8);
+        const int e = Clamp(endPos, s + 1, 9);
+        c.params[0] = s;
+        c.params[1] = e;
+        c.params[2] = Clamp(ampA, 1, 7);
+        c.params[3] = Clamp(ampB, 1, 7);
+        c.params[4] = Clamp(freqHz, 1, 40);
+        c.params[5] = Clamp(period, 0, 7);
         return c;
     }
 

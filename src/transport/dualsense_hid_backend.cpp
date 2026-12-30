@@ -66,6 +66,7 @@ uint32_t DualSenseCrc32(const uint8_t* data, size_t len, uint8_t seedHeaderByte)
 //   0x22 = Bow
 //   0x25 = Weapon (crisp section break snap)
 //   0x26 = 10-zone Vibration / MultiplePositionVibration
+//   0x27 = Machine (pulsed dual-amplitude mechanical resistance)
 void EncodeDualSenseTriggerBlock(const TriggerCommand& cmd, uint8_t outBlock[11]) {
     std::memset(outBlock, 0, 11);
     switch (cmd.mode) {
@@ -136,8 +137,7 @@ void EncodeDualSenseTriggerBlock(const TriggerCommand& cmd, uint8_t outBlock[11]
             break;
         }
 
-        case TriggerEffectMode::Bow:
-        default: {
+        case TriggerEffectMode::Bow: {
             const int s = std::clamp(cmd.params[0], 0, 7);
             const int e = std::clamp(cmd.params[1], s + 1, 8);
             const uint16_t mask = static_cast<uint16_t>((1u << s) | (1u << e));
@@ -149,6 +149,27 @@ void EncodeDualSenseTriggerBlock(const TriggerCommand& cmd, uint8_t outBlock[11]
             outBlock[3] = static_cast<uint8_t>(f | (snap << 3));
             break;
         }
+
+        case TriggerEffectMode::Machine: {
+            const int s = std::clamp(cmd.params[0], 1, 8);
+            const int e = std::clamp(cmd.params[1], s + 1, 9);
+            const uint16_t mask = static_cast<uint16_t>((1u << s) | (1u << e));
+            const uint8_t ampA = static_cast<uint8_t>(std::clamp(cmd.params[2], 0, 7));
+            const uint8_t ampB = static_cast<uint8_t>(std::clamp(cmd.params[3], 0, 7));
+            const uint8_t freq = static_cast<uint8_t>(std::clamp(cmd.params[4], 1, 40));
+            const uint8_t period = static_cast<uint8_t>(std::clamp(cmd.params[5], 0, 7));
+            outBlock[0] = 0x27;
+            outBlock[1] = static_cast<uint8_t>(mask & 0xFFu);
+            outBlock[2] = static_cast<uint8_t>((mask >> 8) & 0xFFu);
+            outBlock[3] = static_cast<uint8_t>((ampA & 0x07u) | ((ampB & 0x07u) << 3));
+            outBlock[4] = freq;
+            outBlock[5] = period;
+            break;
+        }
+
+        default:
+            outBlock[0] = 0x05;
+            break;
     }
 }
 

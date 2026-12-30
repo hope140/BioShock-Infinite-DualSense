@@ -62,10 +62,76 @@ float ParseFloat(const std::string& v, float fallback, float lo, float hi) {
 int ModConfig::scaleTriggerForce(int baseForce, bool isWeapon) const {
     if (baseForce <= 0) return 0;
     const float mult = masterIntensity * (isWeapon ? weaponTriggerIntensity : vigorTriggerIntensity);
+    if (mult <= 0.001f) return 0;
     int scaled = static_cast<int>(std::lround(static_cast<float>(baseForce) * mult));
     if (scaled < 1 && mult > 0.05f) scaled = 1;
     const int cap = std::clamp(maxTriggerForce, 1, 8);
     return std::clamp(scaled, 0, cap);
+}
+
+void ApplyFeelPreset(ModConfig& cfg, int presetIndex) {
+    switch (presetIndex) {
+        case 0: // 轻柔舒适
+            cfg.masterIntensity = 0.65f;
+            cfg.weaponTriggerIntensity = 0.70f;
+            cfg.vigorTriggerIntensity = 0.70f;
+            cfg.hapticsIntensity = 0.70f;
+            cfg.maxTriggerForce = 5;
+            cfg.menuHapticsGain = 35;
+            cfg.footstepGain = 55;
+            cfg.interactionGain = 45;
+            cfg.ambientHapticsGain = 40;
+            cfg.rainHapticsGain = 40;
+            break;
+        case 2: // 强烈冲击
+            cfg.masterIntensity = 1.05f;
+            cfg.weaponTriggerIntensity = 1.05f;
+            cfg.vigorTriggerIntensity = 1.05f;
+            cfg.hapticsIntensity = 1.00f;
+            cfg.maxTriggerForce = 8;
+            cfg.menuHapticsGain = 55;
+            cfg.footstepGain = 90;
+            cfg.interactionGain = 75;
+            cfg.ambientHapticsGain = 75;
+            cfg.rainHapticsGain = 80;
+            break;
+        case 1: {
+            static const ModConfig defaults{};
+            cfg.masterIntensity = defaults.masterIntensity;
+            cfg.weaponTriggerIntensity = defaults.weaponTriggerIntensity;
+            cfg.vigorTriggerIntensity = defaults.vigorTriggerIntensity;
+            cfg.hapticsIntensity = defaults.hapticsIntensity;
+            cfg.maxTriggerForce = defaults.maxTriggerForce;
+            cfg.menuHapticsGain = defaults.menuHapticsGain;
+            cfg.footstepGain = defaults.footstepGain;
+            cfg.interactionGain = defaults.interactionGain;
+            cfg.ambientHapticsGain = defaults.ambientHapticsGain;
+            cfg.rainHapticsGain = defaults.rainHapticsGain;
+            break;
+        }
+        default: break; // Custom leaves the user's current values intact.
+    }
+}
+
+int DetectFeelPreset(const ModConfig& cfg) {
+    auto nearF = [](float a, float b) { return std::fabs(a - b) < 0.015f; };
+    for (int idx = 0; idx < 3; ++idx) {
+        ModConfig ref = cfg;
+        ApplyFeelPreset(ref, idx);
+        if (nearF(cfg.masterIntensity, ref.masterIntensity) &&
+            nearF(cfg.weaponTriggerIntensity, ref.weaponTriggerIntensity) &&
+            nearF(cfg.vigorTriggerIntensity, ref.vigorTriggerIntensity) &&
+            nearF(cfg.hapticsIntensity, ref.hapticsIntensity) &&
+            cfg.maxTriggerForce == ref.maxTriggerForce &&
+            cfg.menuHapticsGain == ref.menuHapticsGain &&
+            cfg.footstepGain == ref.footstepGain &&
+            cfg.interactionGain == ref.interactionGain &&
+            cfg.ambientHapticsGain == ref.ambientHapticsGain &&
+            cfg.rainHapticsGain == ref.rainHapticsGain) {
+            return idx;
+        }
+    }
+    return 3; // 自定义
 }
 
 int ModConfig::scaleHapticIntensity(int baseIntensity) const {
@@ -176,6 +242,8 @@ static bool ParseConfigEntries(const std::string& text, ModConfig& cfg) {
             cfg.enableDualSenseXInputBridge = ParseBool(val, cfg.enableDualSenseXInputBridge);
         } else if (key == "touchpad_click_as_back") {
             cfg.touchpadClickAsBack = ParseBool(val, cfg.touchpadClickAsBack);
+        } else if (key == "touchpad_split_click") {
+            cfg.touchpadSplitClick = ParseBool(val, cfg.touchpadSplitClick);
         } else if (key == "stick_deadzone") {
             cfg.stickDeadzone = ParseInt(val, cfg.stickDeadzone, 0, 12000);
         } else if (key == "enable_detailed_melee") {
@@ -220,6 +288,12 @@ static bool ParseConfigEntries(const std::string& text, ModConfig& cfg) {
             cfg.enableAudioHapticsSupplement = ParseBool(val, cfg.enableAudioHapticsSupplement);
         } else if (key == "audio_haptics_gain") {
             cfg.audioHapticsGain = ParseInt(val, cfg.audioHapticsGain, 1, 100);
+        } else if (key == "enable_controller_speaker") {
+            cfg.enableControllerSpeaker = ParseBool(val, cfg.enableControllerSpeaker);
+        } else if (key == "controller_speaker_gain") {
+            cfg.controllerSpeakerGain = ParseInt(val, cfg.controllerSpeakerGain, 0, 100);
+        } else if (key == "enable_diagnostic_trace") {
+            cfg.enableDiagnosticTrace = ParseBool(val, cfg.enableDiagnosticTrace);
         } else {
             continue;
         }
@@ -291,6 +365,7 @@ std::string RenderConfigText(const ModConfig& cfg, const std::string& existingTe
 
         { "Input", "enable_dualsense_xinput_bridge", fmtBool(cfg.enableDualSenseXInputBridge) },
         { "Input", "touchpad_click_as_back", fmtBool(cfg.touchpadClickAsBack) },
+        { "Input", "touchpad_split_click", fmtBool(cfg.touchpadSplitClick) },
         { "Input", "stick_deadzone", std::to_string(std::clamp(cfg.stickDeadzone, 0, 12000)) },
 
         { "Features", "enable_ps_button_icons", fmtBool(cfg.enablePsButtonIcons) },
@@ -316,6 +391,9 @@ std::string RenderConfigText(const ModConfig& cfg, const std::string& existingTe
         { "Features", "rain_haptics_gain", std::to_string(std::clamp(cfg.rainHapticsGain, 0, 100)) },
         { "Features", "enable_audio_haptics_supplement", fmtBool(cfg.enableAudioHapticsSupplement) },
         { "Features", "audio_haptics_gain", std::to_string(std::clamp(cfg.audioHapticsGain, 1, 100)) },
+        { "Features", "enable_controller_speaker", fmtBool(cfg.enableControllerSpeaker) },
+        { "Features", "controller_speaker_gain", std::to_string(std::clamp(cfg.controllerSpeakerGain, 0, 100)) },
+        { "Features", "enable_diagnostic_trace", fmtBool(cfg.enableDiagnosticTrace) },
     };
 
     if (existingText.empty()) {

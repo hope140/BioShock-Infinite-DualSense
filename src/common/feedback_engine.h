@@ -64,9 +64,12 @@ private:
     int sentAudioGain_ = 0;
 
     uint64_t lastWeaponShotMs_ = 0;
+    float autoShotIntervalMs_ = 0.0f;
     bool sawTriggerHeldSinceShot_ = false;
     uint64_t recoilKickUntilMs_ = 0;
+    uint64_t vigorCastKickUntilMs_ = 0;
     uint64_t lastGameHapticMs_ = 0;
+    uint64_t ambientDedupUntilMs_ = 0;
     uint64_t lastHapticSentMs_ = 0;
     uint64_t activeHapticUntilMs_ = 0;
     int activeHapticPriority_ = 0;

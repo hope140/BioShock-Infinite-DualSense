@@ -211,24 +211,24 @@ Assert-BsiDeployment ([IO.File]::ReadAllText($core) -eq 'unrelated component') '
 [IO.File]::Move($core, "$core.other")
 
 # Simulate a standalone release. Stale or changed payloads must fail before touching the game.
-Set-BsiTestPackage '1.3.0'
+Set-BsiTestPackage '0.9.1'
 [IO.File]::WriteAllText((Join-Path $testScripts 'verify.ps1'), 'throw "Do not execute the manifest helper"')
 Assert-BsiRejected { & $install -GameBinDir $game } 'Missing release checksums'
 Write-BsiTestManifest
 [IO.File]::AppendAllText((Join-Path $testBuild 'BSIDualSense.dll'), 'changed')
 Assert-BsiRejected { & $install -GameBinDir $game } 'checksum mismatch'
-Set-BsiTestPackage '1.3.0'
+Set-BsiTestPackage '0.9.1'
 [IO.File]::WriteAllText((Join-Path $testDir 'VERSION'), $currentVersion)
 Assert-BsiRejected { & $install -GameBinDir $game } 'mismatched'
-Set-BsiTestPackage '1.3.0'
+Set-BsiTestPackage '0.9.1'
 & $install -GameBinDir $game -PreserveConfig
 $info = [IO.File]::ReadAllText($receipt) | ConvertFrom-Json
-Assert-BsiDeployment ($info.format -eq 'BSIDualSense-2' -and $info.version -eq '1.3.0') 'Missing version receipt'
+Assert-BsiDeployment ($info.format -eq 'BSIDualSense-2' -and $info.version -eq '0.9.1') 'Missing version receipt'
 Assert-BsiDeployment ($info.files.'BSIDualSense.dll' -eq (Get-FileHash -LiteralPath $core).Hash) 'Bad digest'
 Assert-BsiRejected { & $rollback -GameBinDir $game } 'No verified previous installation'
 & $launch -GameBinDir $game -VerifyOnly
-[IO.File]::WriteAllText($ini, 'user customized 1.3')
-Set-BsiTestPackage '1.4.0'
+[IO.File]::WriteAllText($ini, 'user customized 0.9.1')
+Set-BsiTestPackage '0.9.2'
 Write-BsiTestManifest
 & $install -GameBinDir $game -PreserveConfig
 $oldCore = (Get-FileHash -LiteralPath $core).Hash
@@ -238,9 +238,9 @@ Write-BsiTestManifest
 & $install -GameBinDir $game -PreserveConfig
 & $install -GameBinDir $game -PreserveConfig
 $info = [IO.File]::ReadAllText($receipt) | ConvertFrom-Json
-Assert-BsiDeployment ($info.previousVersion -eq '1.4.0' -and $info.version -eq $currentVersion) 'Previous version lost'
+Assert-BsiDeployment ($info.previousVersion -eq '0.9.2' -and $info.version -eq $currentVersion) 'Previous version lost'
 Assert-BsiDeployment ((Get-FileHash -LiteralPath $previous).Hash -eq $oldCore) 'Wrong rollback payload'
-Assert-BsiDeployment ([IO.File]::ReadAllText($ini) -eq 'user customized 1.3') 'Upgrade changed user tuning'
+Assert-BsiDeployment ([IO.File]::ReadAllText($ini) -eq 'user customized 0.9.1') 'Upgrade changed user tuning'
 
 # A missing component can be repaired. A different one cannot be replaced silently.
 [IO.File]::Move($watchdog, "$watchdog.missing")
@@ -271,7 +271,7 @@ Assert-BsiDeployment ((Get-FileHash -LiteralPath $previous).Hash -eq $oldCore) '
 & $rollback -GameBinDir $game
 & $launch -GameBinDir $game -VerifyOnly
 $info = [IO.File]::ReadAllText($receipt) | ConvertFrom-Json
-Assert-BsiDeployment ($info.version -eq '1.4.0' -and !$info.previousVersion) 'Wrong version after rollback'
+Assert-BsiDeployment ($info.version -eq '0.9.2' -and !$info.previousVersion) 'Wrong version after rollback'
 Assert-BsiDeployment ((Get-FileHash -LiteralPath $core).Hash -eq $oldCore) 'Rollback restored wrong core'
 Assert-BsiDeployment ((Get-FileHash -LiteralPath $watchdog).Hash -eq $oldWatchdog) 'Wrong watchdog after rollback'
 Assert-BsiDeployment ([IO.File]::ReadAllText($ini) -eq 'user customized 1.5') 'Rollback changed user tuning'

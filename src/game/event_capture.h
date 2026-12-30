@@ -27,6 +27,25 @@ struct Equipment {
     }
 };
 
+// Require two adjacent, valid samples of the same cast cost. A missing
+// getter result or switching fire modes must never synthesize a recovery.
+struct SaltsThreshold {
+    int lastCost = 0;
+    bool enough = false;
+
+    bool Observe(bool valid, int salts, int cost) {
+        if (!valid || salts < 0 || cost <= 0) {
+            // Preserve the last known trigger state, but break edge detection.
+            lastCost = 0;
+            return false;
+        }
+        const bool ready = lastCost == cost && !enough && salts >= cost;
+        lastCost = cost;
+        enough = salts >= cost;
+        return ready;
+    }
+};
+
 struct PlayerLife {
     const void* controller = nullptr;
     const void* pawn = nullptr;
@@ -171,18 +190,35 @@ struct VigorHold {
 struct Reload {
     bool active = false;
     bool started = false;
+    bool wasEmpty = false;
+    int insertedCount = 0;
+    uint8_t inactiveGrace = 0;
 
-    bool Start() {
+    bool Start(bool empty = false) {
         if (started) return false;
         active = started = true;
+        wasEmpty = empty;
+        insertedCount = 0;
+        inactiveGrace = 0;
         return true;
     }
-    void Sample(bool running) {
-        if (running) active = true;
-        else *this = {};
+    void OnAmmoInsert() {
+        ++insertedCount;
     }
-    bool End() {
+    void Sample(bool running) {
+        if (running) {
+            active = true;
+            inactiveGrace = 0;
+        } else if (started && inactiveGrace < 2) {
+            // Brief 1-2 frame grace so a Sample(false) right before StopReload doesn't swallow ReloadEnd.
+            ++inactiveGrace;
+        } else {
+            *this = {};
+        }
+    }
+    bool End(bool* outCompleted = nullptr) {
         const bool wasActive = active;
+        if (outCompleted) *outCompleted = (insertedCount > 0 || !started);
         *this = {};
         return wasActive;
     }
@@ -257,6 +293,8 @@ struct Movement {
     bool hasPosition = false;
     uint8_t previous = 0;
     uint64_t fallStart = 0;
+    float maxDownwardSpeed = 0.0f;
+    uint8_t stairStepStreak = 0;
 
     // Returns at most one transition per sample. Discontinuous position data
     // establishes a fresh baseline rather than a fake high-speed ride or landing.
@@ -267,6 +305,8 @@ struct Movement {
         st.isFalling = physics == 2 || physics == 4;
         st.onSkyline = physics == 0x11;
         st.horizontalSpeedUu = 0;
+        st.verticalSpeedUu = 0;
+        st.isOnStairs = false;
         if (!pos || !std::isfinite(pos->x) || !std::isfinite(pos->y) || !std::isfinite(pos->z) ||
             !std::isfinite(dtSec) || dtSec <= 0.0f) {
             *this = {};
@@ -279,8 +319,22 @@ struct Movement {
             if (xy + dz * dz > limit * limit) {
                 previous = 0;
                 fallStart = 0;
+                maxDownwardSpeed = 0.0f;
+                stairStepStreak = 0;
             } else {
                 st.horizontalSpeedUu = std::clamp(std::sqrt(xy) / dtSec, 0.0f, 3500.0f);
+                st.verticalSpeedUu = std::clamp(dz / dtSec, -4000.0f, 4000.0f);
+                if (st.isFalling && st.verticalSpeedUu < 0.0f) {
+                    maxDownwardSpeed = std::max(maxDownwardSpeed, -st.verticalSpeedUu);
+                }
+                if (physics == 1 && st.horizontalSpeedUu > 40.0f &&
+                    std::fabs(dz) >= 1.2f && std::fabs(dz) <= 28.0f &&
+                    std::fabs(st.verticalSpeedUu) >= 55.0f && std::fabs(st.verticalSpeedUu) <= 450.0f) {
+                    if (stairStepStreak < 12) ++stairStepStreak;
+                } else if (stairStepStreak > 0) {
+                    --stairStepStreak;
+                }
+                st.isOnStairs = (stairStepStreak >= 3);
             }
         }
         hasPosition = true;
@@ -289,13 +343,30 @@ struct Movement {
             if (st.onSkyline) event.type = GameEventType::SkylineAttach;
             else if (previous == 0x11) event.type = GameEventType::SkylineDetach;
             const bool wasFalling = previous == 2 || previous == 4;
-            if (st.isFalling && !wasFalling) fallStart = now;
-            if (physics == 1 && wasFalling && fallStart && now >= fallStart && now - fallStart >= 260) {
-                event.type = GameEventType::GroundLanding;
-                event.param1 = std::clamp(static_cast<float>(now - fallStart - 200) / 900.0f, 0.18f, 1.0f);
+            if (st.isFalling && !wasFalling) {
+                fallStart = now;
+                maxDownwardSpeed = 0.0f;
+            }
+            if (physics == 1 && wasFalling && fallStart && now >= fallStart) {
+                const uint64_t airMs = now - fallStart;
+                const bool airTriggered = (airMs >= 260);
+                const bool speedTriggered = (maxDownwardSpeed >= 520.0f && airMs >= 180);
+                if (airTriggered || speedTriggered) {
+                    event.type = GameEventType::GroundLanding;
+                    const float timeImpact = airMs > 200
+                        ? std::clamp(static_cast<float>(airMs - 200) / 900.0f, 0.18f, 1.0f)
+                        : 0.18f;
+                    const float velImpact = (maxDownwardSpeed > 280.0f)
+                        ? std::clamp((maxDownwardSpeed - 280.0f) / 1100.0f, 0.18f, 1.0f)
+                        : 0.0f;
+                    event.param1 = std::max(timeImpact, velImpact);
+                }
             }
         }
-        if (!st.isFalling) fallStart = 0;
+        if (!st.isFalling) {
+            fallStart = 0;
+            maxDownwardSpeed = 0.0f;
+        }
         previous = physics;
         return event;
     }

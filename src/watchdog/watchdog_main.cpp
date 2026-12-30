@@ -69,8 +69,13 @@ int RunWatchdog(int argc, LPWSTR* argv) {
         ResetTarget target{};
         if (argc != 4 || !WaitForResetTarget(argv[2], argv[3], target)) return 2;
         if (RecoverSession(target)) return 0;
-        Sleep(40); // One retry on the same endpoint after a transient failure.
-        return RecoverSession(target) ? 0 : 1;
+        // Three bounded retries on the same endpoint after a transient HID/DSX busy state.
+        static constexpr DWORD kRetryDelaysMs[] = {40, 80, 150};
+        for (DWORD delayMs : kRetryDelaysMs) {
+            Sleep(delayMs);
+            if (RecoverSession(target)) return 0;
+        }
+        return 1;
     }
 
     unsigned long long pid = 0, index = 0, port = 0;

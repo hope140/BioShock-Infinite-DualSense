@@ -88,9 +88,19 @@ inline Diagnostics Diagnose(const DeployStatus& deploy, bool enabled, bool dirty
     }
     if (td.outputConfirmed) add("设备输出", "写入成功", "后端已接受指令，实际阻力及震动仍需手动确认。", Level::Ready);
     else add("设备输出", "尚未确认", "待机、暂停或未绑定时可能没有输出。请结合写入失败次数判断。", Level::Info);
-    if (td.usesDirectAudioHaptics) add("四声道触觉", "端点就绪", "音频端点可用，不代表游戏已经发出震动请求。", Level::Ready);
-    else if (!audioEnabled) add("四声道触觉", "已关闭", "当前配置未启用四声道触觉。", Level::Info);
-    else if (!yielded && muted) add("四声道触觉", "静音或无音量", "检查手柄音频端点音量。可用时改由普通震动输出。", Level::Attention);
+    if (td.usesDirectAudioHaptics) {
+        if (td.audioEndpointVolume <= 100 && td.audioEndpointVolume < 80) {
+            add("四声道触觉", "端点音量偏低",
+                "检测到 Windows 中 DualSense 播放设备音量低于 80%。如需增强触感，请先检查耳机连接，再逐步调整端点音量。",
+                Level::Attention);
+        } else {
+            add("四声道触觉", "端点就绪", td.audioEndpointVolume > 100
+                ? "端点可用，当前插件未提供音量信息。"
+                : "音频端点可用且音量正常，不代表游戏已经发出震动请求。", Level::Ready);
+        }
+    } else if (!audioEnabled) add("四声道触觉", "已关闭", "当前配置未启用四声道触觉。", Level::Info);
+    else if (td.audioEndpointMuted || (!yielded && muted))
+        add("四声道触觉", "静音或无音量", "DualSense 音频端点已静音或音量过低。请检查对应设备的静音和音量设置。", Level::Attention);
     else add("四声道触觉", "未启用", "检查 USB 或虚拟四声道端点。无可用端点时使用兼容反馈。", Level::Info);
     out.summary += "写入失败 " + std::to_string(td.failedWrites) + "  过期脉冲 " +
                    std::to_string(td.expiredPulses) + "  丢弃事件 " + std::to_string(td.droppedEvents) + "\r\n";

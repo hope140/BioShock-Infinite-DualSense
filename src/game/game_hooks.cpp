@@ -70,6 +70,7 @@ std::atomic<uint64_t> g_outputReadyMs{0};
 std::atomic<bool> g_inputBridgeEnabled{false};
 std::atomic<bool> g_enablePsButtonIcons{true};
 std::atomic<bool> g_psButtonIconsActive{false};
+std::atomic<bool> g_enableDiagnosticTrace{false};
 
 DualSenseInputBridge& InputBridge() {
     // Process lifetime. A static DualSenseInputBridge would join its reader
@@ -121,6 +122,7 @@ struct CachedWeaponId {
     bool identified = false;
     WeaponCategory weaponCat = WeaponCategory::None;
     VigorCategory vigorCat = VigorCategory::None;
+    int32_t maxMag = 0;
     char name[64] = {};
 };
 CachedWeaponId g_cachedRh{};
@@ -135,6 +137,7 @@ bool RefreshWeaponId(const void* obj, bool isVigor, CachedWeaponId& cache) {
         cache.name[0] = '\0';
         cache.weaponCat = WeaponCategory::None;
         cache.vigorCat = VigorCategory::None;
+        cache.maxMag = 0;
     }
     if (!archetype || cache.name[0]) return changed;
     char name[64]{};
@@ -276,6 +279,102 @@ float g_prevHealth = -1.0f;
 float g_observedMaxHealth = 100.0f;
 uint64_t g_lastDryFireMs = 0;
 uint64_t g_lastNoSaltsMs = 0;
+uint64_t g_lastDirectDamageMs = 0;
+uint64_t g_lastDirectSkylineDetachMs = 0;
+uint64_t g_lastTraceFireMs = 0;
+FVector g_lastViewLoc{};
+int32_t g_lastViewYaw = 0;
+bool g_hasViewPose = false;
+const void* g_lastFloorMatPtr = nullptr;
+SurfaceMaterial g_lastFloorMat = SurfaceMaterial::Default;
+bool g_vigorTrapArmedNotified = false;
+capture::SaltsThreshold g_saltsThreshold{};
+
+SurfaceMaterial ResolveFloorSurface(void* pawn) {
+    void* physMat = nullptr;
+    if (!pawn || !patterns::ReadField(pawn, patterns::kPawnFloorPhysMatOffset, physMat) || !physMat) {
+        return SurfaceMaterial::Default;
+    }
+    if (physMat == g_lastFloorMatPtr) return g_lastFloorMat;
+    g_lastFloorMatPtr = physMat;
+    g_lastFloorMat = SurfaceMaterial::Default;
+
+    const void* obj = physMat;
+    char firstName[96]{};
+    for (int depth = 0; depth < 4 && obj; ++depth) {
+        int32_t nameIdx = -1;
+        char nameBuf[96]{};
+        if (patterns::ReadField(obj, patterns::kUObjectNameIndexOffset, nameIdx) &&
+            patterns::FNameText(nameIdx, nameBuf, sizeof(nameBuf)) && nameBuf[0]) {
+            if (depth == 0) strcpy_s(firstName, nameBuf);
+            const SurfaceMaterial mat = ClassifySurfaceMaterial(nameBuf);
+            if (mat != SurfaceMaterial::Default) {
+                g_lastFloorMat = mat;
+                if (g_enableDiagnosticTrace.load(std::memory_order_relaxed)) {
+                    log::Info("Trace: Surface '%s' -> %s (depth=%d)", nameBuf, SurfaceMaterialName(mat), depth);
+                }
+                break;
+            }
+        }
+        const void* arch = nullptr;
+        if (!patterns::ReadField(obj, patterns::kUObjectArchetypeOffset, arch) || arch == obj) break;
+        obj = arch;
+    }
+    if (g_lastFloorMat == SurfaceMaterial::Default && firstName[0] &&
+        g_enableDiagnosticTrace.load(std::memory_order_relaxed)) {
+        log::Info("Trace: Unmapped PhysicalMaterial '%s' -> Default", firstName);
+    }
+    return g_lastFloorMat;
+}
+
+DamageKind ClassifyDamageTypeObject(const void* dmgType) {
+    if (!dmgType) return DamageKind::Generic;
+    const void* obj = dmgType;
+    for (int depth = 0; depth < 3 && obj; ++depth) {
+        int32_t nameIdx = -1;
+        char nameBuf[96]{};
+        if (patterns::ReadField(obj, patterns::kUObjectNameIndexOffset, nameIdx) &&
+            patterns::FNameText(nameIdx, nameBuf, sizeof(nameBuf)) && nameBuf[0]) {
+            char low[96]{};
+            size_t len = 0;
+            for (; nameBuf[len] && len + 1 < sizeof(low); ++len) {
+                low[len] = (nameBuf[len] >= 'A' && nameBuf[len] <= 'Z')
+                    ? static_cast<char>(nameBuf[len] + ('a' - 'A')) : nameBuf[len];
+            }
+            low[len] = '\0';
+            auto has = [&](const char* needle) { return std::strstr(low, needle) != nullptr; };
+            if (has("explos") || has("rpg") || has("rocket") || has("grenade") || has("flak") || has("blast") || has("mortar"))
+                return DamageKind::Explosion;
+            if (has("fire") || has("burn") || has("flame") || has("incin") || has("devil") || has("heater"))
+                return DamageKind::Fire;
+            if (has("shock") || has("electr") || has("volt") || has("lightning") || has("arc"))
+                return DamageKind::Shock;
+            if (has("melee") || has("hook") || has("bash") || has("handyman") || has("punch") || has("slam"))
+                return DamageKind::Melee;
+            if (has("fall") || has("crush"))
+                return DamageKind::Fall;
+            if (has("bullet") || has("shot") || has("pistol") || has("rifle") || has("carbine") || has("sniper") || has("gun"))
+                return DamageKind::Bullet;
+        }
+        const void* arch = nullptr;
+        if (!patterns::ReadField(obj, patterns::kUObjectArchetypeOffset, arch) || arch == obj) break;
+        obj = arch;
+    }
+    return DamageKind::Generic;
+}
+
+bool IsTrapCapableVigor(VigorCategory v) {
+    switch (v) {
+        case VigorCategory::DevilsKiss:
+        case VigorCategory::MurderOfCrows:
+        case VigorCategory::BuckingBronco:
+        case VigorCategory::ShockJockey:
+        case VigorCategory::OldManWinter:
+            return true;
+        default:
+            return false;
+    }
+}
 
 void SelectShield(void* shield) {
     const void* cls = nullptr;
@@ -298,6 +397,12 @@ void ResetPerPawnTransientState() {
     g_reload = {};
     g_shield = {};
     g_lastDryFireMs = g_lastNoSaltsMs = 0;
+    g_lastDirectDamageMs = g_lastDirectSkylineDetachMs = 0;
+    g_hasViewPose = false;
+    g_lastFloorMatPtr = nullptr;
+    g_lastFloorMat = SurfaceMaterial::Default;
+    g_vigorTrapArmedNotified = false;
+    g_saltsThreshold = {};
     SelectShield(nullptr);
     RefreshWeaponId(nullptr, false, g_cachedRh);
     RefreshWeaponId(nullptr, true, g_cachedLh);
@@ -311,6 +416,8 @@ bool SelectHand(void* obj, Hand hand) {
     if (hand == Hand::Vigor && RefreshWeaponId(obj, true, g_cachedLh)) {
         g_lastNoSaltsMs = 0;
         g_hold = {};
+        g_vigorTrapArmedNotified = false;
+        g_saltsThreshold = {};
     }
     return hand == Hand::Gun ? g_cachedRh.identified && g_cachedRh.weaponCat != WeaponCategory::None
                              : g_cachedLh.identified && g_cachedLh.vigorCat != VigorCategory::None;
@@ -340,120 +447,127 @@ Hand EquippedHand(void* obj) {
     return SelectHand(obj, hand) ? hand : Hand::Unknown;
 }
 
-// Keep each original trampoline until the normal callback drain, even if
-// activating its partner failed. Some DLC classes share only one of the two methods.
+bool LocalController(void* self);
+
+// Static startup melee hooks (all 3 melee classes share identical vtable targets 0x833480 & 0x834890).
+// Eliminates mid-frame SuspendThread hooking completely!
 using VoidThiscallFn = void(__fastcall*)(void* self, void* edx);
-struct MeleeMethod {
-    void* address = nullptr;
-    VoidThiscallFn original = nullptr;
-    bool enabled = false;
-};
-using Methods = std::array<MeleeMethod, 4>;
-Methods g_performMethods{}, g_missMethods{};
-struct MeleePair {
-    const void* vtable = nullptr;
-    MeleeMethod* perform = nullptr;
-    MeleeMethod* miss = nullptr;
-    bool Ready() const { return perform && miss && perform->enabled && miss->enabled; }
-};
-MeleePair g_meleePair{};
+VoidThiscallFn g_origStaticMeleePerform = nullptr;
+VoidThiscallFn g_origStaticMeleeMiss = nullptr;
+bool g_staticMeleeReady = false;
 capture::MeleeSwing* g_swing = nullptr;
-capture::Retry g_meleeRetry{};
-capture::ClassKey g_meleeTable{};
 const void* g_meleeObject = nullptr;
 
-template <size_t Slot>
-void __fastcall DetourMeleePerform(void* self, void* edx) {
+void __fastcall DetourStaticMeleePerform(void* self, void* edx) {
     CallbackScope callback;
-    const auto& method = g_performMethods[Slot];
-    if (!OnGameThread() || !self || self != g_meleeObject ||
-        g_meleePair.perform != &method || !g_meleePair.Ready()) {
-        method.original(self, edx);
+    if (!g_staticMeleeReady || !OnGameThread() || !self || self != g_meleeObject) {
+        if (g_origStaticMeleePerform) g_origStaticMeleePerform(self, edx);
         return;
     }
     const auto generation = g_life.generation;
     capture::MeleeSwing swing{self};
     auto* previous = g_swing;
     g_swing = &swing;
-    method.original(self, edx);
+    if (g_origStaticMeleePerform) g_origStaticMeleePerform(self, edx);
     g_swing = previous;
     const auto outcome = swing.Result(HooksActive() && generation == g_life.generation &&
-                                      self == g_meleeObject && g_meleePair.Ready());
+                                      self == g_meleeObject && g_staticMeleeReady);
     if (outcome != GameEventType::None) {
         g_meleeEvents.fetch_add(1, std::memory_order_relaxed);
         PushEvent({outcome, GetTickCount64()});
     }
 }
 
-template <size_t Slot>
-void __fastcall DetourMeleeMiss(void* self, void* edx) {
+void __fastcall DetourStaticMeleeMiss(void* self, void* edx) {
     CallbackScope callback;
-    const auto& method = g_missMethods[Slot];
-    if (OnGameThread() && g_swing && g_meleePair.miss == &method) g_swing->Miss(self);
-    method.original(self, edx);
+    if (g_staticMeleeReady && OnGameThread() && g_swing) g_swing->Miss(self);
+    if (g_origStaticMeleeMiss) g_origStaticMeleeMiss(self, edx);
 }
 
-MeleeMethod* PrepareMeleeMethod(void* address, Methods& methods, const VoidThiscallFn (&detours)[4]) {
-    if (!address) return nullptr;
-    for (auto& slot : methods) if (slot.address == address) return &slot;
-    if (!patterns::VerifyRetArity(static_cast<const uint8_t*>(address), 0, 0x200)) return nullptr;
-    for (size_t i = 0; i < methods.size(); ++i) {
-        auto& slot = methods[i];
-        if (slot.address) continue;
-        if (MH_CreateHook(address, reinterpret_cast<void*>(detours[i]),
-                          reinterpret_cast<void**>(&slot.original)) != MH_OK) return nullptr;
-        slot.address = address;
-        return &slot;
+// 360-degree directional & typed damage observer: AXPlayerController::OnPlayerTookDamage (RVA 0x6F18B0, ret 4)
+using OnPlayerTookDamageFn = void(__fastcall*)(void* self, void* edx, const void* dmgInfo);
+OnPlayerTookDamageFn g_origOnPlayerTookDamage = nullptr;
+
+void __fastcall DetourOnPlayerTookDamage(void* self, void* edx, const void* dmgInfo) {
+    CallbackScope callback;
+    if (g_origOnPlayerTookDamage) g_origOnPlayerTookDamage(self, edx, dmgInfo);
+    if (!dmgInfo || !LocalController(self) || !g_life.playing) return;
+
+    float dmgAmount = 0.0f;
+    if (!patterns::ReadField(dmgInfo, patterns::kDmgInfoAmountOffset, dmgAmount) ||
+        !std::isfinite(dmgAmount) || dmgAmount <= 0.1f) return;
+
+    const void* dmgType = nullptr;
+    const void* causer = nullptr;
+    FVector origin{};
+    FVector hitLoc{};
+    patterns::ReadField(dmgInfo, patterns::kDmgInfoTypeOffset, dmgType);
+    patterns::ReadField(dmgInfo, patterns::kDmgInfoCauserOffset, causer);
+    const bool hasOrigin = patterns::ReadField(dmgInfo, patterns::kDmgInfoOriginOffset, origin) &&
+                           std::isfinite(origin.x) && std::isfinite(origin.y) && std::isfinite(origin.z) &&
+                           (std::fabs(origin.x) + std::fabs(origin.y) + std::fabs(origin.z) > 0.5f);
+    const bool hasHitLoc = patterns::ReadField(dmgInfo, patterns::kDmgInfoHitLocOffset, hitLoc) &&
+                           std::isfinite(hitLoc.x) && std::isfinite(hitLoc.y) && std::isfinite(hitLoc.z) &&
+                           (std::fabs(hitLoc.x) + std::fabs(hitLoc.y) + std::fabs(hitLoc.z) > 0.5f);
+
+    FVector src{};
+    bool hasSrc = false;
+    if (hasOrigin) {
+        src = origin;
+        hasSrc = true;
+    } else if (causer && patterns::ReadField(causer, patterns::kActorLocationOffset, src) &&
+               std::isfinite(src.x) && std::isfinite(src.y)) {
+        hasSrc = true;
+    } else if (hasHitLoc) {
+        src = hitLoc;
+        hasSrc = true;
     }
-    return nullptr;
+
+    float dirX = 0.0f;
+    float dirY = 0.0f;
+    if (hasSrc && g_hasViewPose) {
+        const float vx = src.x - g_lastViewLoc.x;
+        const float vy = src.y - g_lastViewLoc.y;
+        const float dist = std::sqrt(vx * vx + vy * vy);
+        if (dist > 1.0f) {
+            const float inv = 1.0f / dist;
+            const float nx = vx * inv;
+            const float ny = vy * inv;
+            const float yawRad = static_cast<float>(g_lastViewYaw) * (6.28318530718f / 65536.0f);
+            const float cy = std::cos(yawRad);
+            const float sy = std::sin(yawRad);
+            // UE3 left-handed Z-up: Forward=(cos, sin), Right=(-sin, cos)
+            dirY = std::clamp(nx * cy + ny * sy, -1.0f, 1.0f);
+            dirX = std::clamp(-nx * sy + ny * cy, -1.0f, 1.0f);
+        }
+    }
+
+    const uint64_t now = GetTickCount64();
+    g_lastDirectDamageMs = now;
+    GameEvent ev{GameEventType::DamageTaken, now};
+    ev.param1 = std::clamp(dmgAmount / std::max(50.0f, g_observedMaxHealth), 0.08f, 1.0f);
+    ev.damageKind = ClassifyDamageTypeObject(dmgType);
+    ev.dirX = dirX;
+    ev.dirY = dirY;
+    PushEvent(ev);
+
+    if (g_enableDiagnosticTrace.load(std::memory_order_relaxed)) {
+        log::Info("Trace: DamageTaken amt=%.1f kind=%u dir=(%.2f,%.2f)",
+                  dmgAmount, static_cast<unsigned>(ev.damageKind), dirX, dirY);
+    }
 }
 
-void TryHookMeleeVtable(void* meleeObj, uint64_t now) {
-    if (meleeObj != g_meleeObject) {
-        g_meleeObject = meleeObj;
-        g_meleePair = {};
-    }
-    if (!meleeObj) return;
-    const void* vt = nullptr;
-    if (!patterns::ReadField(meleeObj, 0, vt) || !vt) {
-        g_meleePair = {};
-        return;
-    }
-    if (g_meleePair.vtable == vt && g_meleePair.Ready()) return;
-    g_meleePair = {};
-    if (g_meleeTable.Changed(vt)) g_meleeRetry = {};
-    if (!g_meleeRetry.Try(now)) return;
-    char className[96]{};
-    if (!reflect::ClassNameOf(meleeObj, className, sizeof(className)) ||
-        !std::strstr(className, "DedicatedMelee")) return;
+// Verified Sky-Line native detach observer: AXPlayerController::OnPlayerLeftSkyline (RVA 0x6F17E0, ret 0)
+VoidThiscallFn g_origOnPlayerLeftSkyline = nullptr;
 
-    std::lock_guard<std::mutex> lock(g_dynamicHookMtx);
-    if (!HooksActive()) return;
-    void* performFn = nullptr;
-    void* missFn = nullptr;
-    if (!patterns::ReadField(vt, patterns::kMeleePerformVtblOffset, performFn) ||
-        !patterns::ReadField(vt, patterns::kMeleeMissVtblOffset, missFn) || performFn == missFn) return;
-
-    static constexpr VoidThiscallFn performHooks[] = {DetourMeleePerform<0>, DetourMeleePerform<1>,
-                                                      DetourMeleePerform<2>, DetourMeleePerform<3>};
-    static constexpr VoidThiscallFn missHooks[] = {DetourMeleeMiss<0>, DetourMeleeMiss<1>,
-                                                   DetourMeleeMiss<2>, DetourMeleeMiss<3>};
-    MeleePair pair{vt, PrepareMeleeMethod(performFn, g_performMethods, performHooks),
-                       PrepareMeleeMethod(missFn, g_missMethods, missHooks)};
-    if (!pair.perform || !pair.miss) return;
-    // Enable the miss observer first. Only publish the pair when both succeeded.
-    const bool newMiss = !pair.miss->enabled;
-    const bool newPerform = !pair.perform->enabled;
-    if (newMiss) pair.miss->enabled = MH_EnableHook(missFn) == MH_OK;
-    if (!pair.miss->enabled) return;
-    if (newPerform) pair.perform->enabled = MH_EnableHook(performFn) == MH_OK;
-    if (!pair.Ready()) {
-        if (newMiss && MH_DisableHook(missFn) == MH_OK) pair.miss->enabled = false;
-        return;
-    }
-    g_meleePair = pair;
-    g_meleeRetry = {};
-    if (newMiss || newPerform) log::Info("Melee hit and miss callbacks ready.");
+void __fastcall DetourOnPlayerLeftSkyline(void* self, void* edx) {
+    CallbackScope callback;
+    if (g_origOnPlayerLeftSkyline) g_origOnPlayerLeftSkyline(self, edx);
+    if (!LocalController(self) || !g_life.playing) return;
+    const uint64_t now = GetTickCount64();
+    g_lastDirectSkylineDetachMs = now;
+    g_skylineEvents.fetch_add(1, std::memory_order_relaxed);
+    PushEvent({GameEventType::SkylineDetach, now});
 }
 
 void SampleGameStateOnGameThread(void* pc, uint64_t nowMs, uint64_t previousMs) {
@@ -557,9 +671,9 @@ void SampleGameStateOnGameThread(void* pc, uint64_t nowMs, uint64_t previousMs) 
     }
     snap.lighthouse = g_inLighthouse;
 
-    // At most one damage event, shield hit, movement transition and hold release.
+    // At most one damage event, shield hit, movement transition, hold release, and vigor ready/trap cue.
     // Publish the sampled events and their corresponding snapshot under one lock.
-    std::array<GameEvent, 4> sampled{};
+    std::array<GameEvent, 6> sampled{};
     exploration::Readings readings{};
     auto publish = [&](const FVector* position) {
         g_sampleStage.store("publish", std::memory_order_relaxed);
@@ -580,7 +694,7 @@ void SampleGameStateOnGameThread(void* pc, uint64_t nowMs, uint64_t previousMs) 
         if (playing) g_playingSamples.fetch_add(1, std::memory_order_relaxed);
     };
     if (!playing) {
-        if (g_enableDetailedMelee) TryHookMeleeVtable(nullptr, nowMs);
+        g_meleeObject = nullptr;
         if (std::isfinite(curHealth)) snap.health = curHealth;
         publish(nullptr);
         return;
@@ -608,12 +722,17 @@ void SampleGameStateOnGameThread(void* pc, uint64_t nowMs, uint64_t previousMs) 
         snap.maxHealth = maxHp;
 
         if (g_prevHealth >= 0.0f && curHealth < g_prevHealth - 0.5f && snap.playerAlive) {
-            const float delta = g_prevHealth - curHealth;
-            GameEvent dmgEv{};
-            dmgEv.type = GameEventType::DamageTaken;
-            dmgEv.timestampMs = nowMs;
-            dmgEv.param1 = std::clamp(delta / std::max(50.0f, maxHp), 0.05f, 1.0f);
-            sampled[0] = dmgEv;
+            // Suppress scalar poll duplicate when OnPlayerTookDamage already emitted directional damage!
+            const bool recentDirect = g_lastDirectDamageMs && nowMs >= g_lastDirectDamageMs &&
+                                      (nowMs - g_lastDirectDamageMs) < 100;
+            if (!recentDirect) {
+                const float delta = g_prevHealth - curHealth;
+                GameEvent dmgEv{};
+                dmgEv.type = GameEventType::DamageTaken;
+                dmgEv.timestampMs = nowMs;
+                dmgEv.param1 = std::clamp(delta / std::max(50.0f, maxHp), 0.05f, 1.0f);
+                sampled[0] = dmgEv;
+            }
         }
         g_prevHealth = curHealth;
     } else {
@@ -660,24 +779,45 @@ void SampleGameStateOnGameThread(void* pc, uint64_t nowMs, uint64_t previousMs) 
 
     FVector pos{};
     uint32_t stance = 0;
-    if (phys == 1 && patterns::ReadField(p, points::kPawnStance, stance))
+    if (phys == 1 && patterns::ReadField(p, points::kPawnStance, stance)) {
         readings.crouched = (stance & 8u) != 0;
+        snap.isCrouched = (readings.crouched != 0);
+    }
+    snap.groundSurface = ResolveFloorSurface(pawn);
     const bool knownPos = patterns::ReadField(p, patterns::kActorLocationOffset, pos);
     sampled[2] = g_movement.Update(snap, phys, knownPos ? &pos : nullptr, dtSec);
+    if (sampled[2].type == GameEventType::GroundLanding) {
+        sampled[2].surface = snap.groundSurface;
+    } else if (sampled[2].type == GameEventType::SkylineDetach) {
+        const bool recentDirectDetach = g_lastDirectSkylineDetachMs && nowMs >= g_lastDirectSkylineDetachMs &&
+                                        (nowMs - g_lastDirectSkylineDetachMs) < 150;
+        if (recentDirectDetach) sampled[2] = {};
+    }
     if (sampled[2].type == GameEventType::SkylineAttach || sampled[2].type == GameEventType::SkylineDetach)
         g_skylineEvents.fetch_add(1, std::memory_order_relaxed);
+
+    if (snap.onSkyline) {
+        float tbarY = 0.0f;
+        if (patterns::ReadField(pc, patterns::kPcTBarStickYOffset, tbarY) && std::isfinite(tbarY)) {
+            snap.skylineInputY = std::clamp(tbarY, -1.0f, 1.0f);
+        }
+        float dynSpd = 0.0f;
+        if (patterns::ReadField(p, patterns::kPawnTBarDynSpeedOffset, dynSpd) && std::isfinite(dynSpd)) {
+            snap.skylineAccelDelta = std::clamp(dynSpd, -2000.0f, 2000.0f);
+        }
+    }
 
     // Equipped RH Gun & LH Vigor (fast direct AXInventoryManager read)
     g_sampleStage.store("inventory", std::memory_order_relaxed);
     const auto slots = ReadEquippedWeapons(pawn);
     const bool gunReady = SelectEquippedHand(slots, pawn, Hand::Gun);
     const bool vigorReady = SelectEquippedHand(slots, pawn, Hand::Vigor);
-    if (g_enableDetailedMelee) {
-        g_sampleStage.store("melee", std::memory_order_relaxed);
+    if (g_staticMeleeReady) {
         void* owner = (gunReady || vigorReady) && slots.melee ? ReadWeaponOwner(slots.melee) : nullptr;
-        const bool eligible = capture::CanInspectMelee(g_enableDetailedMelee, gunReady, vigorReady,
-                                                       slots.melee, pawn, owner);
-        TryHookMeleeVtable(eligible ? slots.melee : nullptr, nowMs);
+        const bool eligible = capture::CanInspectMelee(true, gunReady, vigorReady, slots.melee, pawn, owner);
+        g_meleeObject = eligible ? slots.melee : nullptr;
+    } else {
+        g_meleeObject = nullptr;
     }
     void* rhGun = gunReady ? slots.gun.item : nullptr;
     void* lhVigor = vigorReady ? slots.vigor.item : nullptr;
@@ -703,6 +843,7 @@ void SampleGameStateOnGameThread(void* pc, uint64_t nowMs, uint64_t previousMs) 
         int32_t maxMag = 0;
         if (SafeCallIntGetter(patterns::kWeaponGetRawMaxAmmoCountRva, rhGun, maxMag) && maxMag > 0) {
             snap.maxMagAmmo = maxMag;
+            g_cachedRh.maxMag = maxMag;
         }
         float curHeat = 0, maxHeat = 0;
         if (patterns::ReadField(rhGun, patterns::kWeaponCurChargeOffset, curHeat) &&
@@ -728,6 +869,22 @@ void SampleGameStateOnGameThread(void* pc, uint64_t nowMs, uint64_t previousMs) 
         }
         snap.vigorHoldSeconds = static_cast<float>(g_hold.Elapsed(nowMs)) * 0.001f;
 
+        // Read verified real UE3 vigor preload/trap-arming fields (+0x3E3 & +0x74C)
+        uint8_t preloadState = 0;
+        int32_t preloadLvl = 0;
+        patterns::ReadField(lhVigor, patterns::kWeaponPreloadStateOffset, preloadState);
+        patterns::ReadField(lhVigor, patterns::kWeaponPreloadLevelOffset, preloadLvl);
+        snap.vigorPreloadLevel = (preloadState == 5 || preloadLvl > 0) ? std::max(1, preloadLvl) : 0;
+        const bool trapArmedNow = (snap.vigorPreloadLevel > 0) ||
+                                  (snap.vigorHolding && IsTrapCapableVigor(snap.vigor) && snap.vigorHoldSeconds >= 0.65f);
+        if (!snap.vigorHolding && snap.vigorPreloadLevel == 0) {
+            g_vigorTrapArmedNotified = false;
+        } else if (trapArmedNow && !g_vigorTrapArmedNotified) {
+            g_vigorTrapArmedNotified = true;
+            sampled[4] = {GameEventType::VigorTrapArmed, nowMs};
+            sampled[4].vigor = snap.vigor;
+        }
+
         int32_t curSalts = 0;
         int32_t maxSalts = 0;
         int32_t cost = 0;
@@ -740,9 +897,19 @@ void SampleGameStateOnGameThread(void* pc, uint64_t nowMs, uint64_t previousMs) 
         if (okCur && okMax && curSalts >= 0 && maxSalts > 0 && curSalts <= maxSalts)
             readings.salts = curSalts;
         if (okCost && cost > 0) snap.vigorSaltCost = cost;
-        snap.vigorHasEnoughSalts = !okCur || curSalts >= std::max(1, snap.vigorSaltCost);
+        if (g_saltsThreshold.Observe(okCur && okMax && okCost && maxSalts > 0 &&
+                                     curSalts <= maxSalts, curSalts, cost)) {
+            sampled[5] = {GameEventType::SaltsReady, nowMs};
+            sampled[5].vigor = snap.vigor;
+        }
+        // The capacity getter is only needed for validating the notification.
+        // A known amount and cost still determine L2 when capacity is unavailable.
+        snap.vigorHasEnoughSalts = okCur && curSalts >= 0 && okCost && cost >= 0
+            ? curSalts >= std::max(1, cost) : g_saltsThreshold.enough;
     } else {
+        g_saltsThreshold = {};
         g_hold = {};
+        g_vigorTrapArmedNotified = false;
     }
 
     publish(knownPos ? &pos : nullptr);
@@ -766,6 +933,11 @@ void __fastcall DetourGetPlayerViewPoint(void* self, void* edx, FVector* outLoc,
     if (!owner && g_gameTid.compare_exchange_strong(owner, tid, std::memory_order_relaxed)) owner = tid;
     if (owner != tid) return;
 
+    if (outLoc && outRot && std::isfinite(outLoc->x) && std::isfinite(outLoc->y) && std::isfinite(outLoc->z)) {
+        g_lastViewLoc = *outLoc;
+        g_lastViewYaw = outRot->yaw;
+        g_hasViewPose = true;
+    }
     g_viewPointCalls.fetch_add(1, std::memory_order_relaxed);
     const uint64_t now = GetTickCount64();
     const uint64_t previous = g_sampleGate.last;
@@ -866,8 +1038,11 @@ int32_t __fastcall DetourCredit(void* self, void* edx, int32_t amount) {
 int32_t __fastcall DetourJump(void* self, void* edx, int32_t arg) {
     CallbackScope callback;
     const auto success = g_origJump(self, edx, arg);
-    if (success && self && OnGameThread() && self == g_latchedPawn.load(std::memory_order_relaxed))
-        NotifyAction(Action::Jump);
+    if (success && self && OnGameThread() && self == g_latchedPawn.load(std::memory_order_relaxed)) {
+        GameEvent ev{GameEventType::JumpTakeoff, GetTickCount64()};
+        ev.param1 = 1.0f;
+        PushEvent(ev);
+    }
     return success;
 }
 
@@ -903,6 +1078,9 @@ void __fastcall DetourConsumeAmmo(void* self, void* edx) {
         if (patterns::ReadField(self, patterns::kWeaponAmmoCountOffset, remaining)) {
             if (remaining == 0) ev.intParam = 2;
             else if (remaining == 1) ev.intParam = 1;
+            if (g_cachedRh.maxMag > 1 && remaining > 0) {
+                ev.param3 = std::clamp(static_cast<float>(remaining) / static_cast<float>(g_cachedRh.maxMag), 0.0f, 1.0f);
+            }
         }
     } else {
         g_vigorCastEvents.fetch_add(1, std::memory_order_relaxed);
@@ -946,6 +1124,18 @@ uint8_t __fastcall DetourBeginFire(void* self, void* edx, uint32_t fireMode, uin
         (hand == Hand::Gun ? g_cachedRh : g_cachedLh).id.object != self) return ok;
 
     const uint64_t now = GetTickCount64();
+    if (g_enableDiagnosticTrace.load(std::memory_order_relaxed) && (now - g_lastTraceFireMs) >= 120) {
+        g_lastTraceFireMs = now;
+        uint8_t r2 = 0, l2 = 0;
+        {
+            std::lock_guard lock(g_stateMtx);
+            r2 = g_playerInput.right;
+            l2 = g_playerInput.left;
+        }
+        log::Info("Trace: BeginFire hand=%s mode=%u ok=%u rawR2=%u rawL2=%u",
+                  hand == Hand::Gun ? "Gun" : "Vigor", fireMode & 0xFFu, static_cast<unsigned>(ok),
+                  static_cast<unsigned>(r2), static_cast<unsigned>(l2));
+    }
     GameEvent ev{};
     ev.timestampMs = now;
     if (hand == Hand::Gun) {
@@ -1003,11 +1193,14 @@ void EmitReload(GameEventType type, int32_t amount = 0) {
 
 void __fastcall DetourStartReload(void* self, void* edx) {
     CallbackScope callback;
+    int32_t magBefore = -1;
+    patterns::ReadField(self, patterns::kWeaponAmmoCountOffset, magBefore);
     if (g_origStartReload) g_origStartReload(self, edx);
     if (EquippedHand(self) != Hand::Gun) return;
     uint32_t flags = 0;
+    const bool isEmpty = (magBefore == 0);
     if (patterns::ReadField(self, patterns::kWeaponFlagsOffset, flags) &&
-        (flags & 0x4000u) && g_reload.Start()) EmitReload(GameEventType::ReloadStart);
+        (flags & 0x4000u) && g_reload.Start(isEmpty)) EmitReload(GameEventType::ReloadStart, isEmpty ? 1 : 0);
 }
 
 void __fastcall DetourReloadAmmo(void* self, void* edx, int32_t amount) {
@@ -1017,14 +1210,19 @@ void __fastcall DetourReloadAmmo(void* self, void* edx, int32_t amount) {
     if (g_origReloadAmmo) g_origReloadAmmo(self, edx, amount);
     if (EquippedHand(self) != Hand::Gun) return;
     const bool compared = known && patterns::ReadField(self, patterns::kWeaponAmmoCountOffset, after);
-    if (capture::Reload::Inserted(compared, before, after, amount))
-        EmitReload(GameEventType::ReloadAmmoInsert, amount);
+    if (capture::Reload::Inserted(compared, before, after, amount)) {
+        g_reload.OnAmmoInsert();
+        EmitReload(GameEventType::ReloadAmmoInsert, g_reload.insertedCount);
+    }
 }
 
 void __fastcall DetourStopReload(void* self, void* edx) {
     CallbackScope callback;
     if (g_origStopReload) g_origStopReload(self, edx);
-    if (EquippedHand(self) == Hand::Gun && g_reload.End()) EmitReload(GameEventType::ReloadEnd);
+    bool completed = true;
+    if (EquippedHand(self) == Hand::Gun && g_reload.End(&completed)) {
+        EmitReload(GameEventType::ReloadEnd, completed ? 1 : -1);
+    }
 }
 
 // 6. AXRechargeShield::OnDischarge / OnRecharge (ret 0)
@@ -1763,6 +1961,51 @@ bool Install(const ModConfig& cfg) {
                     reinterpret_cast<void*>(&DetourLoadXboxMetadata), reinterpret_cast<void**>(&g_origLoadXboxMetadata));
     }
 
+    // 13. AXPlayerController::OnPlayerTookDamage (RVA 0x6F18B0, ret 4) - 360-degree directional & typed damage
+    {
+        static const uint8_t pat[] = {
+            0x51, 0x56, 0x8B, 0xF1, 0x57, 0x8B, 0x7C, 0x24, 0x10, 0x8B, 0x8E, 0xFC,
+            0x01, 0x00, 0x00, 0xF3, 0x0F, 0x10, 0x47, 0x44, 0xF3, 0x0F, 0x11, 0x44
+        };
+        SafeHookRva("AXPC::OnPlayerTookDamage", patterns::kPcOnPlayerTookDamageRva, pat,
+                    "xxxxxxxxxxxxxxxxxxxxxxxx", sizeof(pat), 4,
+                    reinterpret_cast<void*>(&DetourOnPlayerTookDamage),
+                    reinterpret_cast<void**>(&g_origOnPlayerTookDamage));
+    }
+    // 14. AXPlayerController::OnPlayerLeftSkyline (RVA 0x6F17E0, ret 0) - immediate native Sky-Line detach
+    {
+        static const uint8_t pat[] = {
+            0x83, 0xEC, 0x08, 0x53, 0x56, 0x8B, 0xF1, 0x8B, 0x8E, 0xFC, 0x01, 0x00,
+            0x00, 0x85, 0xC9, 0x74, 0x26, 0x8B, 0x81, 0xD4, 0x03, 0x00, 0x00, 0x8D
+        };
+        SafeHookRva("AXPC::OnPlayerLeftSkyline", patterns::kPcOnPlayerLeftSkylineRva, pat,
+                    "xxxxxxxxxxxxxxxxxxxxxxxx", sizeof(pat), 0,
+                    reinterpret_cast<void*>(&DetourOnPlayerLeftSkyline),
+                    reinterpret_cast<void**>(&g_origOnPlayerLeftSkyline));
+    }
+    // 15. Static startup safe Melee hit/miss hooks (zero runtime SuspendThread!)
+    g_staticMeleeReady = false;
+    if (g_enableDetailedMelee) {
+        static const uint8_t perfPat[] = {
+            0x83, 0xEC, 0x3C, 0x56, 0x8B, 0xF1, 0x83, 0xBE, 0x88, 0x0D, 0x00, 0x00,
+            0x00, 0x0F, 0x84, 0x80, 0x00, 0x00, 0x00, 0x8D, 0x44, 0x24, 0x20, 0x50
+        };
+        static const uint8_t missPat[] = {
+            0xF3, 0x0F, 0x10, 0x81, 0x20, 0x0F, 0x00, 0x00, 0x6A, 0x00, 0xFF, 0x35,
+            0x00, 0x00, 0x00, 0x00, 0xFF, 0x35, 0x00, 0x00, 0x00, 0x00, 0x51, 0xF3
+        };
+        const bool okMiss = SafeHookRva("AXMelee::SetMeleeMissFireTime", patterns::kMeleeMissRva, missPat,
+                                        "xxxxxxxxxxxx????xx????xx", sizeof(missPat), 0,
+                                        reinterpret_cast<void*>(&DetourStaticMeleeMiss),
+                                        reinterpret_cast<void**>(&g_origStaticMeleeMiss));
+        const bool okPerf = okMiss && SafeHookRva("AXMelee::PerformMeleeAtView", patterns::kMeleePerformRva, perfPat,
+                                                  "xxxxxxxxxxxxxxxxxxxxxxxx", sizeof(perfPat), 0,
+                                                  reinterpret_cast<void*>(&DetourStaticMeleePerform),
+                                                  reinterpret_cast<void**>(&g_origStaticMeleePerform));
+        g_staticMeleeReady = okMiss && okPerf;
+        if (g_staticMeleeReady) log::Info("Static startup melee hit/miss hooks ready (zero mid-frame suspend).");
+    }
+
     // Optional. The displacement estimator stays available if verification fails.
     g_footstepHook = SafeHookRva("AXPawn::PlayFootStepEffects", patterns::kPawnFootstepRva,
         patterns::kPawnFootstepStart, "xxxxxxxxxxxxxxxxxxx", sizeof(patterns::kPawnFootstepStart), 20,
@@ -1856,14 +2099,8 @@ void Uninstall() {
     g_life = {};
     g_sampleGate = {};
     g_pcClass = g_pawnClass = g_meterClass = {};
-    g_meleePair = {};
+    g_staticMeleeReady = false;
     g_meleeObject = nullptr;
-    g_meleeRetry = {};
-    g_meleeTable = {};
-    if (!g_mhInit) {
-        g_performMethods = {};
-        g_missMethods = {};
-    }
     ResetPerPawnTransientState();
     {
         std::lock_guard<std::mutex> lock(g_stateMtx);
@@ -1903,13 +2140,14 @@ void SetRuntimeFlags(const ModConfig& cfg, bool dualSenseActive, bool sceneAudio
     g_translateAmbientRumble.store(cfg.translateAmbientRumble, std::memory_order_relaxed);
     g_outputReadyMs.store(cfg.enabled && dualSenseActive ? GetTickCount64() : 0, std::memory_order_release);
     g_enablePsButtonIcons.store(cfg.enablePsButtonIcons, std::memory_order_relaxed);
+    g_enableDiagnosticTrace.store(cfg.enableDiagnosticTrace || cfg.logLevel >= 3, std::memory_order_relaxed);
 
     const bool prevBridge = g_inputBridgeEnabled.exchange(cfg.enableDualSenseXInputBridge, std::memory_order_relaxed);
     if (cfg.enableDualSenseXInputBridge) {
         if (!prevBridge) {
-            InputBridge().Start(cfg.touchpadClickAsBack, cfg.stickDeadzone);
+            InputBridge().Start(cfg.touchpadClickAsBack, cfg.stickDeadzone, cfg.touchpadSplitClick);
         } else {
-            InputBridge().UpdateOptions(cfg.touchpadClickAsBack, cfg.stickDeadzone);
+            InputBridge().UpdateOptions(cfg.touchpadClickAsBack, cfg.stickDeadzone, cfg.touchpadSplitClick);
         }
     } else if (prevBridge) {
         InputBridge().Stop();

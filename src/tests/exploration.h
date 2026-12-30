@@ -207,7 +207,7 @@ void TestExploration() {
             CHECK(!step.menuActive && step.event.type == E::Footstep && step.event.timestampMs == now);
             CHECK(step.event.intParam == static_cast<int>(count % 2));
             CHECK(step.event.param1 > 0 && step.event.param1 <= 1);
-            if (rate <= 340) CHECK(step.event.param1 <= 0.221f);
+            if (rate <= 340) CHECK(step.event.param1 >= 0.28f && step.event.param1 <= 0.78f);
             if (rate >= 600) CHECK(step.event.param1 >= 0.85f);
             CHECK(!lastStep || now - lastStep >= (rate <= 340 ? 646u : 426u));
             CHECK(take(now).event.type == E::None);

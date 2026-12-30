@@ -120,8 +120,10 @@ void TestImmersiveAudio() {
     const auto walking = inspect(cue(Footstep, 0, FootstepAtSpeed(240).strength));
     const auto running = inspect(cue(Footstep, 0, FootstepAtSpeed(600).strength));
     CHECK(walking.gripsOnly && running.gripsOnly);
-    CHECK(walking.peak > 0.01f && walking.peak < running.peak * 0.25f);
-    CHECK(walking.jump < running.jump * 0.25f && running.jump < 0.005f);
+    // Perceptual range contract: normal walk has clear sole presence, sprint is substantially heavier without clipping.
+    CHECK(walking.peak >= 0.06f && walking.peak <= 0.18f);
+    CHECK(running.peak >= walking.peak * 1.35f && running.peak <= 0.30f);
+    CHECK(walking.jump < 0.008f && running.jump < 0.012f);
     CHECK(walking.left > 2 * walking.right && running.left > 2 * running.right);
     std::printf("  Step PCM peaks at 240/600 UU/s: %.4f/%.4f\n", walking.peak, running.peak);
 
@@ -147,6 +149,43 @@ void TestImmersiveAudio() {
     CHECK(combined.gripsOnly && combined.peak < 0.32f && combined.jump < 0.01f);
     environment.Reset();
     CHECK(inspect(render(environment, 32)).peak == 0);
+
+    // Switching and firing within one worker tick must leave the new tail
+    // intact, even when the event arrives one snapshot ahead of the weapon.
+    for (bool eventFirst : {false, true}) {
+        DualSenseHapticSynth switched, reference;
+        GameStateSnapshot st{};
+        st.inGameplay = st.playerAlive = true;
+        st.inMenu = false;
+        st.weapon = WeaponCategory::Pistol;
+        st.weaponGeneration = 4;
+        switched.UpdateContinuous(st, .68f, 5000);
+        GameEvent first{WeaponFired, 5008, WeaponCategory::Shotgun};
+        first.weaponGeneration = 5;
+        if (eventFirst) {
+            switched.TriggerEvent(first, .68f);
+            switched.UpdateContinuous(st, .68f, 5008);
+        }
+        st.weapon = first.weapon;
+        st.weaponGeneration = 5;
+        switched.UpdateContinuous(st, .68f, 5016);
+        if (!eventFirst) switched.TriggerEvent(first, .68f);
+        reference.TriggerEvent(first, .68f);
+        const auto actual = render(switched, 120);
+        CHECK(actual == render(reference, 120));
+        CHECK(tail(actual, 20) > .30f);
+    }
+    for (int delay : {0, 4, 10, 16}) {
+        DualSenseHapticSynth transition;
+        transition.TriggerEvent({WeaponFired, 1000, WeaponCategory::RPG}, .68f);
+        render(transition, 8);
+        transition.BeginSoftSilence();
+        if (delay) render(transition, delay);
+        transition.TriggerEvent({MenuNavigate, 1008u + delay}, .25f);
+        auto menu = render(transition, 120);
+        CHECK(inspect(menu).peak > .03f && tail(menu, 30) == 0.f);
+        CHECK(!transition.ActiveVoiceCount());
+    }
 
     // Rendering incidental texture must never advance the gunshot noise seed.
     // Compare samples, not just voice counts, for the same-ms deduplication rule.

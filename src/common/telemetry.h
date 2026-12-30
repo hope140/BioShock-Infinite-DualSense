@@ -61,7 +61,7 @@ struct LiveTelemetryData {
     uint8_t isFalling = 0;
     uint8_t rawLeftTrigger = 0;
     uint8_t rawRightTrigger = 0;
-    uint8_t pad0 = 0;
+    uint8_t audioEndpointVolume = 255; // 0..100 Windows DualSense endpoint volume; 255 = unknown
     float shieldFraction = 0.0f;
     float horizontalSpeedUu = 0.0f;
 
@@ -117,7 +117,7 @@ struct LiveTelemetryData {
     uint8_t buildVerified = 0;
     uint8_t inputBridgeConnected = 0;
     uint8_t psButtonIconsActive = 0;
-    uint8_t pad2 = 0;
+    uint8_t audioEndpointMuted = 0; // 1 when DualSense 4ch audio endpoint is muted or <5%
     int32_t hooksInstalled = 0;
     int32_t hooksFailed = 0;
     uint32_t viewPointCalls = 0;

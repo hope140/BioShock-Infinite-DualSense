@@ -12,8 +12,10 @@ namespace bsi_ds {
 namespace {
 
 constexpr uint64_t kConnectedProbeIntervalMs = 2000;
+constexpr uint64_t kLiveConnectedProbeIntervalMs = 8000;
 constexpr uint64_t kDisconnectedProbeIntervalMs = 1200;
 constexpr uint64_t kDsxReclaimCheckMs = 3000;
+constexpr uint64_t kDsxProfileCacheTtlMs = 15000;
 
 const char* ConnName(ConnectionKind k) {
     switch (k) {
@@ -136,6 +138,17 @@ bool IsDsxProfileUsingNativeVirtualPassthrough() {
     return (virtDev == "DUALSENSE") && passthrough && useTriggers && !sendOut;
 }
 
+bool IsDsxProfileUsingNativeVirtualPassthroughCached(uint64_t nowMs) {
+    static uint64_t sLastCheckMs = 0;
+    static bool sCachedResult = false;
+    if (sLastCheckMs != 0 && nowMs >= sLastCheckMs && (nowMs - sLastCheckMs) < kDsxProfileCacheTtlMs) {
+        return sCachedResult;
+    }
+    sCachedResult = IsDsxProfileUsingNativeVirtualPassthrough();
+    sLastCheckMs = nowMs ? nowMs : 1;
+    return sCachedResult;
+}
+
 } // namespace
 
 TransportManager::TransportManager(const ModConfig& cfg) : cfg_(cfg) {
@@ -246,7 +259,7 @@ void TransportManager::BindDsx(BackendCapabilities& probe,
     const auto virt = SelectDualSense(devices, request, true, single);
     if (!virt.ambiguous && !virt.hidPath.empty()) {
         const bool preferVirtual = request.bluetooth || (single && !usingTestOverrides_ &&
-                                                       IsDsxProfileUsingNativeVirtualPassthrough());
+                                                       IsDsxProfileUsingNativeVirtualPassthroughCached(nowMs));
         if (preferVirtual) {
             probe.binding = virt;
             if (cfg_.transportMode == TransportMode::Auto && nowMs >= retryVirtualAfterMs_) {
@@ -382,7 +395,8 @@ bool TransportManager::PollConnection(uint64_t nowMs) {
             lastProbeMs_ = 0;
         }
     }
-    const uint64_t interval = IsDualSenseActive() ? kConnectedProbeIntervalMs : kDisconnectedProbeIntervalMs;
+    const uint64_t connectedInterval = usingTestOverrides_ ? kConnectedProbeIntervalMs : kLiveConnectedProbeIntervalMs;
+    const uint64_t interval = IsDualSenseActive() ? connectedInterval : kDisconnectedProbeIntervalMs;
     if (lastProbeMs_ && nowMs - lastProbeMs_ < interval) return NeedsSync();
 
     lastProbeMs_ = nowMs;

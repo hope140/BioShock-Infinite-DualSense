@@ -2,12 +2,23 @@
 
 #include <cstdarg>
 #include <string>
+#include <thread>
 
 namespace bsi_ds::log {
 
-void Init(const wchar_t* fileName = L"bsi_dualsense.log", int level = 2);
+// Owned by RunWorker. On cooperative unload the worker drains and joins the
+// writer. On process exit no joinable static thread is destroyed by the loader.
+class Session {
+public:
+    Session(const wchar_t* fileName, int level);
+    ~Session();
+    Session(const Session&) = delete;
+    Session& operator=(const Session&) = delete;
+private:
+    std::thread writer_;
+};
+
 void SetLevel(int level);
-void Shutdown();
 std::wstring DataDir();
 
 void Error(const char* fmt, ...);

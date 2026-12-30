@@ -75,7 +75,8 @@ bool IsMemoryReadable(const void* ptr, size_t bytes) {
     const uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
     if (start < 0x10000 || !ContainsRange(UINTPTR_MAX, start, bytes)) return false;
     const uintptr_t end = start + bytes;
-
+    // Page protection can change within a single tick. Never reuse a previous
+    // readable verdict, since even a caught access can consume PAGE_GUARD.
     uintptr_t cur = start;
     while (cur < end) {
         MEMORY_BASIC_INFORMATION mbi{};
@@ -87,7 +88,8 @@ bool IsMemoryReadable(const void* ptr, size_t bytes) {
                                prot == PAGE_WRITECOPY || prot == PAGE_EXECUTE_READ ||
                                prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY);
         if (!readable) return false;
-        const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        const uintptr_t regionBase = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        const uintptr_t regionEnd = regionBase + mbi.RegionSize;
         if (regionEnd <= cur) return false;
         cur = regionEnd;
     }

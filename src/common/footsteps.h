@@ -1,11 +1,16 @@
 #pragma once
 
+#include "common/game_state.h"
+
 #include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <string_view>
 
 namespace bsi_ds {
 
-// The game exposes position, not foot contacts or a reliable sprint flag.
-// Use the same smooth speed curve for gameplay and the two single-step previews.
+// Smooth perceptual sub-linear curve for footsteps so slow/normal walking has clear
+// heel-strike presence while sprint stays weighty without causing hand numbness.
 struct FootstepProfile {
     float pulsesPerSecond;
     float strength;
@@ -14,8 +19,59 @@ struct FootstepProfile {
 inline FootstepProfile FootstepAtSpeed(float speedUu) {
     const float t = std::clamp((speedUu - 340.0f) / 260.0f, 0.0f, 1.0f);
     const float run = t * t * (3.0f - 2.0f * t);
-    const float walk = std::clamp(speedUu / 340.0f, 0.0f, 1.0f);
-    return {1.55f + 0.80f * run, 0.08f + 0.14f * walk + 0.64f * run};
+    const float v = std::clamp((speedUu - 60.0f) / 540.0f, 0.0f, 1.0f);
+    const float strength = (speedUu <= 1.0f) ? 0.0f : std::clamp(0.28f + 0.72f * std::pow(v, 0.72f), 0.25f, 1.0f);
+    return {1.55f + 0.80f * run, strength};
+}
+
+inline SurfaceMaterial ClassifySurfaceMaterial(const char* rawName) {
+    if (!rawName || !rawName[0]) return SurfaceMaterial::Default;
+    char lower[128]{};
+    size_t n = 0;
+    for (; rawName[n] && n + 1 < sizeof(lower); ++n) {
+        lower[n] = static_cast<char>(std::tolower(static_cast<unsigned char>(rawName[n])));
+    }
+    lower[n] = '\0';
+    const std::string_view sv(lower, n);
+    auto has = [&](std::string_view needle) { return sv.find(needle) != std::string_view::npos; };
+
+    if (has("water") || has("puddle") || has("wet") || has("shallow") || has("splash") || has("liquid"))
+        return SurfaceMaterial::Water;
+    if (has("carpet") || has("rug") || has("fabric") || has("cloth") || has("velvet") || has("upholster"))
+        return SurfaceMaterial::Carpet;
+    if (has("metal") || has("steel") || has("iron") || has("tin") || has("grate") || has("brass") ||
+        has("copper") || has("pipe") || has("hull") || has("catwalk"))
+        return SurfaceMaterial::Metal;
+    if (has("wood") || has("plank") || has("deck") || has("timber") || has("board") || has("parquet") || has("dock"))
+        return SurfaceMaterial::Wood;
+    if (has("grass") || has("foliage") || has("leaf") || has("leaves") || has("moss") || has("turf"))
+        return SurfaceMaterial::Grass;
+    if (has("gravel") || has("sand") || has("pebble") || has("rubble") || has("cinder") || has("snow"))
+        return SurfaceMaterial::Gravel;
+    if (has("dirt") || has("mud") || has("earth") || has("soil") || has("clay"))
+        return SurfaceMaterial::Dirt;
+    if (has("stair") || has("step"))
+        return SurfaceMaterial::Stairs;
+    if (has("stone") || has("concrete") || has("marble") || has("brick") || has("tile") || has("cobble") ||
+        has("rock") || has("cement") || has("granite") || has("pavement") || has("glass") || has("plaster"))
+        return SurfaceMaterial::Stone;
+    return SurfaceMaterial::Default;
+}
+
+inline const char* SurfaceMaterialName(SurfaceMaterial m) {
+    switch (m) {
+        case SurfaceMaterial::Stone:  return "Stone";
+        case SurfaceMaterial::Wood:   return "Wood";
+        case SurfaceMaterial::Metal:  return "Metal";
+        case SurfaceMaterial::Carpet: return "Carpet";
+        case SurfaceMaterial::Dirt:   return "Dirt";
+        case SurfaceMaterial::Grass:  return "Grass";
+        case SurfaceMaterial::Gravel: return "Gravel";
+        case SurfaceMaterial::Water:  return "Water";
+        case SurfaceMaterial::Stairs: return "Stairs";
+        case SurfaceMaterial::Default:
+        default:                      return "Default";
+    }
 }
 
 } // namespace bsi_ds

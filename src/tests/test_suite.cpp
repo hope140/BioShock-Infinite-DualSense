@@ -47,6 +47,7 @@
 #include "game/patterns.h"
 #include "game/watchdog_session.h"
 #include "gui/session_policy.h"
+#include "gui/live_controller_session.h"
 #include "gui/config_guard.h"
 #include "gui/diagnostics.h"
 #include "bsi_version.h"
@@ -303,7 +304,10 @@ void TestConfig() {
 
     ModConfig cfg{};
     CHECK(cfg.enabled == true);
-    CHECK(cfg.maxTriggerForce == 7);
+    CHECK(cfg.maxTriggerForce == 6);
+    CHECK(cfg.footstepGain == 78 && cfg.menuHapticsGain == 36);
+    CHECK(cfg.rainHapticsGain == 50 && cfg.ambientHapticsGain == 46);
+    CHECK(!cfg.enableControllerSpeaker && !cfg.enableDiagnosticTrace && !cfg.touchpadSplitClick);
 
     const std::string ini = R"(
         ; comment line
@@ -372,8 +376,12 @@ void TestConfig() {
     edited.enableDualSenseXInputBridge = false;
     edited.touchpadClickAsBack = false;
     edited.stickDeadzone = 3200;
-    CHECK(!edited.enableDetailedMelee);
-    edited.enableDetailedMelee = true;
+    CHECK(edited.enableDetailedMelee);
+    edited.enableDetailedMelee = false;
+    edited.touchpadSplitClick = true;
+    edited.enableControllerSpeaker = true;
+    edited.controllerSpeakerGain = 42;
+    edited.enableDiagnosticTrace = true;
     edited.enablePsButtonIcons = false;
     edited.lightbarBrightness = 120;
     edited.hapticsMode = HapticsMode::HdPreset;
@@ -480,6 +488,25 @@ void TestConfig() {
     CHECK(rx.eventToBuffer.count == 2 && rx.eventToBuffer.p95Us == 14000);
     CHECK(rx.queueToAck.count == 5 && rx.queueToAck.lastUs == 320);
     CHECK(rx.rightTriggerParams[4] == 6);
+    tx.audioEndpointVolume = 0;
+    tx.audioEndpointMuted = 1;
+    pub.Publish(tx);
+    CHECK(rdr.Read(rx) && rx.audioEndpointVolume == 0 && rx.audioEndpointMuted == 1);
+    tx.audioEndpointMuted = 0;
+    pub.Publish(tx);
+    // Emulate a V1.0 producer that left the fourth header word and padding zero.
+    HANDLE mapping = OpenFileMappingW(FILE_MAP_WRITE, FALSE, testShm);
+    CHECK(mapping != nullptr);
+    if (mapping) {
+        auto* header = static_cast<uint32_t*>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, 16));
+        CHECK(header != nullptr);
+        if (header) {
+            header[3] = 0;
+            CHECK(rdr.Read(rx) && rx.audioEndpointVolume == 255 && !rx.audioEndpointMuted);
+            UnmapViewOfFile(header);
+        }
+        CloseHandle(mapping);
+    }
     rdr.Close();
     pub.Close();
 }
@@ -1747,10 +1774,15 @@ void TestAuditFixRegressions() {
 #include "tests/event_capture.h"
 #include "tests/controller_io.h"
 #include "tests/session_stability.h"
+#include "tests/native_upgrades.h"
 
 } // namespace
 
+#include "tests/showcase.h"
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--offline-exit-host") == 0)
+        return RunExitHost();
     if (argc >= 2 && std::strcmp(argv[1], "--sleep-dummy") == 0) {
         Sleep(30000);
         return 0;
@@ -1799,6 +1831,7 @@ int main(int argc, char** argv) {
     g_currentSuite = "GUI pulse isolation, deadlines, launch and config targets";
     std::printf("[SUITE] %s\n", g_currentSuite.c_str());
     TestGuiStability();
+    bsi_gui::ShowcaseTest::Run();
     TestConfigGuard();
     TestDiagnostics();
     TestSceneFeedback();
@@ -1815,6 +1848,7 @@ int main(int argc, char** argv) {
     TestLatencyStats();
     TestEventCapture();
     TestEventPipeline();
+    TestNativeUpgrades();
 
     std::printf("==================================================================\n");
     std::printf(" SUMMARY: %d passed, %d failed\n", g_passed, g_failed);

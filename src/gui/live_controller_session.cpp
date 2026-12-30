@@ -1,7 +1,9 @@
 #include "gui/live_controller_session.h"
+#include "bsi_version.h"
 
-#include "common/weapon_catalog.h"
 #include "common/event_queue.h"
+#include "common/footsteps.h"
+#include "common/weapon_catalog.h"
 
 #include <windows.h>
 
@@ -11,6 +13,55 @@
 #include <cstring>
 
 namespace bsi_gui {
+namespace {
+
+int RealisticMagCapacity(bsi_ds::WeaponCategory cat) {
+    switch (cat) {
+        case bsi_ds::WeaponCategory::Pistol:      return 10;
+        case bsi_ds::WeaponCategory::HandCannon:  return 6;
+        case bsi_ds::WeaponCategory::Carbine:     return 8;
+        case bsi_ds::WeaponCategory::Burstgun:    return 18;
+        case bsi_ds::WeaponCategory::MachineGun:  return 35;
+        case bsi_ds::WeaponCategory::Repeater:    return 35;
+        case bsi_ds::WeaponCategory::CrankGun:    return 50;
+        case bsi_ds::WeaponCategory::Shotgun:     return 4;
+        case bsi_ds::WeaponCategory::Heater:      return 1;
+        case bsi_ds::WeaponCategory::SniperRifle: return 4;
+        case bsi_ds::WeaponCategory::RPG:         return 1;
+        case bsi_ds::WeaponCategory::VolleyGun:   return 4;
+        case bsi_ds::WeaponCategory::HailFire:    return 6;
+        case bsi_ds::WeaponCategory::RadarRange:  return 30;
+        case bsi_ds::WeaponCategory::Crossbow:    return 1;
+        default:                                  return 12;
+    }
+}
+
+uint64_t RealisticFireIntervalMs(bsi_ds::WeaponCategory cat) {
+    switch (cat) {
+        case bsi_ds::WeaponCategory::Repeater:   return 75;
+        case bsi_ds::WeaponCategory::CrankGun:   return 85;
+        case bsi_ds::WeaponCategory::RadarRange: return 90;
+        case bsi_ds::WeaponCategory::MachineGun: return 100;
+        case bsi_ds::WeaponCategory::Burstgun:   return 140;
+        case bsi_ds::WeaponCategory::Pistol:     return 190;
+        case bsi_ds::WeaponCategory::Carbine:    return 220;
+        default:                                 return 280;
+    }
+}
+
+// Chapter timing boundaries in ms (total 45,000 ms)
+struct ChapterSpan { uint64_t startMs; uint64_t endMs; };
+constexpr ChapterSpan kChapters[LiveControllerSession::kShowcaseChapterCount] = {
+    {     0,  9000 }, // 0: Footsteps & 5 surfaces + jump/landing
+    {  9000, 14000 }, // 1: Rain & ambient
+    { 14000, 23000 }, // 2: Weapons + Saros low-ammo + empty + reload + shotgun + MG
+    { 23000, 30000 }, // 3: Vigors + trap armed + salts ready + lightbar
+    { 30000, 35000 }, // 4: Melee hit + Sky-Line cruise/brake/detach
+    { 35000, 42000 }, // 5: 360 directional damage + shield break + run&gun sidechain
+    { 42000, 45000 }, // 6: Smooth fade-out & reset
+};
+
+} // namespace
 
 LiveControllerSession::LiveControllerSession() = default;
 
@@ -22,7 +73,6 @@ void LiveControllerSession::Initialize(const bsi_ds::ModConfig& cfg) {
     cfg_ = cfg;
     initialized_ = true;
     yieldedToGame_ = false;
-    // The first Tick checks for an already running game before opening any devices.
     outputTimer_ = std::thread(&LiveControllerSession::MonitorOutput, this);
 }
 
@@ -31,6 +81,7 @@ void LiveControllerSession::Shutdown() {
         std::lock_guard<std::mutex> lock(outputMutex_);
         if (!initialized_) return;
         initialized_ = false;
+        showcaseRunning_ = false;
         outputWake_.notify_one();
     }
     if (outputTimer_.joinable()) outputTimer_.join();
@@ -38,12 +89,24 @@ void LiveControllerSession::Shutdown() {
     telemetryReader_.Close();
 }
 
+void LiveControllerSession::CancelPreviewLocked() {
+    showcaseRunning_ = false;
+    showcaseStatus_.clear();
+    showcaseProgress_ = 0;
+    sandbox_.liveOutputActive = false;
+    sandbox_.weaponAutoFiring = false;
+    pendingEvents_.clear();
+    liveExpired_ = false;
+    pipeline_.Reset();
+}
+
 bool LiveControllerSession::ResetOutput(bool force) {
-    if (audioHaptics_) audioHaptics_->SilenceAll();
+    pipeline_.Reset();
+    if (audioHaptics_) audioHaptics_->SilenceAll(!force);
     const bool ok = !transport_ || (!force && !output_.controller) || transport_->Reset(force);
     if (engine_) engine_->ResetState();
     output_ = {};
-    output_.controller = !ok; // Preserve a failed reset for manual retry or shutdown.
+    output_.controller = !ok;
     forceSync_ = true;
     prevLiveOutputActive_ = false;
     return ok;
@@ -67,17 +130,15 @@ void LiveControllerSession::MonitorOutput() {
             outputWake_.wait_for(lock, std::chrono::milliseconds(output_.stopAtMs - now));
             continue;
         }
-        // A stalled render loop must not keep continuous audio or HID rumble alive.
         liveExpired_ = output_.live;
+        showcaseRunning_ = false;
         ResetOutput(false);
     }
 }
 
 void LiveControllerSession::SuspendOutput() {
     std::lock_guard<std::mutex> lock(outputMutex_);
-    sandbox_.liveOutputActive = false;
-    sandbox_.weaponAutoFiring = false;
-    pendingEvents_.clear();
+    CancelPreviewLocked();
     if (output_.stopAtMs) ResetOutput(false);
 }
 
@@ -90,22 +151,21 @@ void LiveControllerSession::UpdateConfig(const bsi_ds::ModConfig& cfg) {
         cfg_.preferredDevice != cfg.preferredDevice ||
         cfg_.dsxUdpPortOverride != cfg.dsxUdpPortOverride;
 
-    if (output_.stopAtMs && (!cfg.enabled || transportChanged || (cfg_.enableHaptics && !cfg.enableHaptics))) {
-        ResetOutput(false);
-    }
-    if (!cfg.enabled) {
-        sandbox_.liveOutputActive = false;
-        pendingEvents_.clear();
+    const bool disabledHaptics = (cfg_.enableHaptics && !cfg.enableHaptics) ||
+        (cfg_.usbAudioHaptics != cfg.usbAudioHaptics && cfg.usbAudioHaptics == bsi_ds::UsbAudioHapticsMode::Off);
+    if (!cfg.enabled || transportChanged || disabledHaptics) {
+        CancelPreviewLocked();
+        if (output_.stopAtMs || output_.controller || prevLiveOutputActive_) ResetOutput(false);
     }
     cfg_ = cfg;
     if (engine_) engine_->UpdateConfig(cfg_);
-    if (inputBridge_) inputBridge_->UpdateOptions(cfg_.touchpadClickAsBack, cfg_.stickDeadzone);
+    if (inputBridge_) inputBridge_->UpdateOptions(cfg_.touchpadClickAsBack, cfg_.stickDeadzone, cfg_.touchpadSplitClick);
 
     if (!yieldedToGame_ && transport_) transport_->UpdateConfig(cfg_);
 
     if (!yieldedToGame_ && audioHaptics_) {
         if (!cfg_.enableHaptics || cfg_.usbAudioHaptics == bsi_ds::UsbAudioHapticsMode::Off) {
-            audioHaptics_->SilenceAll();
+            audioHaptics_->SilenceAll(false);
             audioHaptics_->Stop();
         } else {
             audioHaptics_->Start(cfg_.usbAudioHaptics);
@@ -138,17 +198,14 @@ void LiveControllerSession::EnsureOfflineStarted() {
     if (!inputBridge_) {
         inputBridge_ = std::make_unique<bsi_ds::DualSenseInputBridge>();
         inputBridge_->SetBinding(binding_);
-        inputBridge_->Start(cfg_.touchpadClickAsBack, cfg_.stickDeadzone);
+        inputBridge_->Start(cfg_.touchpadClickAsBack, cfg_.stickDeadzone, cfg_.touchpadSplitClick);
     }
 }
 
 void LiveControllerSession::StopOffline(bool sendReset) {
-    sandbox_.liveOutputActive = false;
-    sandbox_.weaponAutoFiring = false;
-    pendingEvents_.clear();
-
+    CancelPreviewLocked();
     if (audioHaptics_) {
-        audioHaptics_->SilenceAll();
+        audioHaptics_->SilenceAll(false);
         audioHaptics_->Stop();
         audioHaptics_.reset();
     }
@@ -157,7 +214,6 @@ void LiveControllerSession::StopOffline(bool sendReset) {
         inputBridge_.reset();
     }
     if (transport_) {
-        // Discard queued work before releasing the device to the game.
         transport_->Shutdown(sendReset);
         transport_.reset();
     }
@@ -178,25 +234,87 @@ void LiveControllerSession::ResetAndYieldForGame() {
 
 bool LiveControllerSession::EmergencyReset() {
     std::lock_guard<std::mutex> lock(outputMutex_);
-    sandbox_.liveOutputActive = false;
-    sandbox_.weaponAutoFiring = false;
+    CancelPreviewLocked();
     sandbox_.onSkyline = false;
-    pendingEvents_.clear();
+    sandbox_.rainLevel = 0.0f;
     const bool ok = !yieldedToGame_ && ResetOutput(true);
     previewLeft_ = bsi_ds::TriggerCommand::MakeOff();
     previewRight_ = bsi_ds::TriggerCommand::MakeOff();
     return ok;
 }
 
-void LiveControllerSession::QueueTestEvent(bsi_ds::GameEventType type, float param1, float param2, int32_t intParam) {
+void LiveControllerSession::StartShowcase(int singleChapter, bool abCompare) {
+    std::lock_guard<std::mutex> lock(outputMutex_);
+    if (yieldedToGame_ || !cfg_.enabled) return;
+    CancelPreviewLocked();
+    if (output_.stopAtMs || output_.controller) ResetOutput(false);
+    showcaseRunning_ = true;
+    showcaseAbCompare_ = abCompare;
+    showcaseSingleChapter_ = (singleChapter >= 0 && singleChapter < kShowcaseChapterCount) ? singleChapter : -1;
+    showcaseChapter_ = (showcaseSingleChapter_ >= 0) ? showcaseSingleChapter_ : 0;
+    showcaseStartMs_ = GetTickCount64();
+    showcaseLastCueMs_ = 0;
+    showcaseCueStep_ = 0;
+    showcaseProgress_ = 0.0f;
+    showcaseStatus_ = abCompare ? "A/B 对比演示中..." : ShowcaseChapterLabel(showcaseChapter_);
+    sandbox_.liveOutputActive = true;
+    sandbox_.weaponAutoFiring = false;
+    pendingEvents_.clear();
+    if (engine_) engine_->ResetState();
+    forceSync_ = true;
+}
+
+void LiveControllerSession::StopShowcase() {
+    std::lock_guard<std::mutex> lock(outputMutex_);
+    if (!showcaseRunning_) return;
+    CancelPreviewLocked();
+    ResetOutput(false);
+}
+
+void LiveControllerSession::QueueTestEvent(bsi_ds::GameEventType type,
+                                           float param1,
+                                           float param2,
+                                           int32_t intParam,
+                                           bsi_ds::SurfaceMaterial surface,
+                                           bsi_ds::DamageKind dmgKind,
+                                           float dirX,
+                                           float dirY) {
     if (yieldedToGame_ || !cfg_.enabled || !cfg_.enableHaptics) return;
     bsi_ds::GameEvent ev{};
     ev.type = type;
     ev.weapon = sandbox_.weapon;
+    ev.weaponGeneration = sandboxWeaponGen_;
     ev.vigor = sandbox_.vigor;
     ev.param1 = param1;
     ev.param2 = param2;
     ev.intParam = intParam;
+    ev.surface = (surface != bsi_ds::SurfaceMaterial::Default) ? surface : sandbox_.surface;
+    ev.damageKind = dmgKind;
+    ev.dirX = dirX;
+    ev.dirY = dirY;
+
+    // Realistic mag tracking for WeaponFired so low-ammo Saros cue & final-round bolt-lock work identically to game!
+    if (type == bsi_ds::GameEventType::WeaponFired) {
+        const int cap = RealisticMagCapacity(sandbox_.weapon);
+        if (lastSandboxWeapon_ != sandbox_.weapon) {
+            lastSandboxWeapon_ = sandbox_.weapon;
+            sandboxAmmoInMag_ = cap;
+            ++sandboxWeaponGen_;
+            ev.weaponGeneration = sandboxWeaponGen_;
+        }
+        if (sandbox_.weaponEmptyMag) {
+            ev.type = bsi_ds::GameEventType::WeaponDryFire;
+        } else {
+            if (sandboxAmmoInMag_ <= 0) sandboxAmmoInMag_ = cap;
+            --sandboxAmmoInMag_;
+            if (sandboxAmmoInMag_ == 0) {
+                ev.intParam = 2; // final round
+                sandboxAmmoInMag_ = cap; // wrap smoothly for manual single-shot test clicks
+            } else if (cap > 1) {
+                ev.param3 = static_cast<float>(sandboxAmmoInMag_) / static_cast<float>(cap);
+            }
+        }
+    }
     pendingEvents_.push_back(ev);
 }
 
@@ -211,10 +329,12 @@ bsi_ds::GameStateSnapshot LiveControllerSession::BuildSandboxSnapshot(uint64_t n
     st.inputLocked = false;
     st.playerAlive = true;
 
+    const int cap = RealisticMagCapacity(sandbox_.weapon);
     st.weapon = sandbox_.weapon;
-    st.ammoInMag = sandbox_.weaponEmptyMag ? 0 : 12;
-    st.maxMagAmmo = 12;
-    st.spareAmmo = 60;
+    st.weaponGeneration = sandboxWeaponGen_;
+    st.maxMagAmmo = cap;
+    st.ammoInMag = sandbox_.weaponEmptyMag ? 0 : std::clamp(sandboxAmmoInMag_, 1, cap);
+    st.spareAmmo = cap * 4;
     st.weaponReloading = sandbox_.weaponReloading;
     st.weaponFiring = sandbox_.weaponAutoFiring;
     st.weaponZoomed = sandbox_.weaponZoomed;
@@ -233,30 +353,381 @@ bsi_ds::GameStateSnapshot LiveControllerSession::BuildSandboxSnapshot(uint64_t n
     st.maxHealth = 100.0f;
     st.hasShield = sandbox_.hasShield;
     st.shieldBroken = sandbox_.shieldBroken;
-    st.shieldFraction = sandbox_.shieldBroken ? 0.0f : 1.0f;
+    st.shieldRecharging = sandbox_.shieldRecharging;
+    st.shieldFraction = sandbox_.shieldBroken ? 0.0f : (sandbox_.shieldRecharging ? 0.45f : 1.0f);
 
     st.onSkyline = sandbox_.onSkyline;
     st.horizontalSpeedUu = sandbox_.onSkyline ? sandbox_.skylineSpeedUu : 0.0f;
+    st.skylineInputY = sandbox_.onSkyline ? -std::clamp(sandbox_.skylineBrake, 0.0f, 1.0f) : 0.0f;
+    st.groundSurface = sandbox_.surface;
 
     st.rawLeftTrigger = LiveRawL2();
     st.rawRightTrigger = LiveRawR2();
     return st;
 }
 
+void LiveControllerSession::StepShowcase(uint64_t nowMs,
+                                         bsi_ds::GameStateSnapshot& snap,
+                                         std::vector<bsi_ds::GameEvent>& events,
+                                         float& outRain,
+                                         bsi_ds::ModConfig& activeCfg) {
+    using E = bsi_ds::GameEventType;
+    using W = bsi_ds::WeaponCategory;
+    using V = bsi_ds::VigorCategory;
+    using S = bsi_ds::SurfaceMaterial;
+
+    outRain = 0.0f;
+    activeCfg = cfg_;
+    snap = BuildSandboxSnapshot(nowMs);
+    snap.weaponReloading = false;
+    snap.weaponZoomed = false;
+    snap.weaponFiring = false;
+    snap.vigorHolding = false;
+    snap.vigorHasEnoughSalts = true;
+    snap.onSkyline = false;
+    snap.hasShield = true;
+    snap.shieldBroken = false;
+    snap.shieldRecharging = false;
+    snap.health = 100.0f;
+    snap.maxHealth = 100.0f;
+
+    const uint64_t elapsed = (nowMs >= showcaseStartMs_) ? (nowMs - showcaseStartMs_) : 0;
+
+    // Same timeline and current synth in both halves. Only simulate V1.0 gains and gait.
+    if (showcaseAbCompare_) {
+        constexpr uint64_t kTotalAbMs = 12000;
+        if (elapsed >= kTotalAbMs) {
+            showcaseRunning_ = false;
+            showcaseProgress_ = 1.0f;
+            showcaseStatus_ = "A/B 对比已完成";
+            sandbox_.liveOutputActive = false;
+            ResetOutput(false);
+            return;
+        }
+        showcaseProgress_ = static_cast<float>(elapsed) / static_cast<float>(kTotalAbMs);
+        const bool isLegacyA = (elapsed < 6000);
+        const uint64_t localMs = isLegacyA ? elapsed : (elapsed - 6000);
+        snap.weapon = W::Pistol;
+        snap.weaponGeneration = isLegacyA ? 901u : 902u;
+        snap.maxMagAmmo = 10;
+        snap.ammoInMag = 6;
+        if (isLegacyA) {
+            // Respect the user's caps and disabled layers, including zero gain.
+            activeCfg.masterIntensity = std::min(cfg_.masterIntensity, 0.78f);
+            activeCfg.weaponTriggerIntensity = std::min(cfg_.weaponTriggerIntensity, 0.85f);
+            activeCfg.hapticsIntensity = std::min(cfg_.hapticsIntensity, 0.85f);
+            activeCfg.footstepGain = std::min(cfg_.footstepGain, 48);
+            showcaseStatus_ = "[A · V1.0 参数模拟] 步行与手枪点射";
+        } else {
+            if (showcaseChapter_ == 0) {
+                showcaseChapter_ = 1;
+                showcaseCueStep_ = 0;
+                showcaseLastCueMs_ = 0;
+            }
+            showcaseStatus_ = "[B · V" BSI_VERSION " 当前配置] 步行与手枪点射";
+        }
+        if (localMs < 3800) {
+            if (showcaseLastCueMs_ == 0 || nowMs - showcaseLastCueMs_ >= 470) {
+                showcaseLastCueMs_ = nowMs;
+                bsi_ds::GameEvent step{E::Footstep, nowMs};
+                step.intParam = (showcaseCueStep_++ & 1);
+                constexpr float walkSpeed = 240.0f;
+                step.param1 = isLegacyA ? 0.08f + 0.14f * (walkSpeed / 340.0f)
+                                        : bsi_ds::FootstepAtSpeed(walkSpeed).strength;
+                step.param2 = 1.0f;
+                step.surface = isLegacyA ? S::Default : ((showcaseCueStep_ % 4 < 2) ? S::Wood : S::Metal);
+                events.push_back(step);
+            }
+        } else if (localMs >= 4200 && localMs < 5600) {
+            if (nowMs - showcaseLastCueMs_ >= 420) {
+                showcaseLastCueMs_ = nowMs;
+                bsi_ds::GameEvent shot{E::WeaponFired, nowMs, W::Pistol};
+                shot.weaponGeneration = snap.weaponGeneration;
+                shot.param3 = 0.60f;
+                events.push_back(shot);
+            }
+        }
+        return;
+    }
+
+    // Standard 45-second showcase (or single-chapter replay)
+    const uint64_t spanStart = (showcaseSingleChapter_ >= 0) ? kChapters[showcaseSingleChapter_].startMs : 0;
+    const uint64_t spanEnd = (showcaseSingleChapter_ >= 0) ? kChapters[showcaseSingleChapter_].endMs : 45000;
+    const uint64_t totalDur = std::max<uint64_t>(1000, spanEnd - spanStart);
+    if (elapsed >= totalDur) {
+        showcaseRunning_ = false;
+        showcaseProgress_ = 1.0f;
+        showcaseStatus_ = "手感演示已完成并自动复位";
+        sandbox_.liveOutputActive = false;
+        ResetOutput(false);
+        return;
+    }
+    const uint64_t t = spanStart + elapsed;
+    showcaseProgress_ = static_cast<float>(elapsed) / static_cast<float>(totalDur);
+
+    int ch = 0;
+    for (int i = 0; i < kShowcaseChapterCount; ++i) {
+        if (t >= kChapters[i].startMs && t < kChapters[i].endMs) { ch = i; break; }
+    }
+    if (ch != showcaseChapter_) {
+        showcaseChapter_ = ch;
+        showcaseCueStep_ = 0;
+        showcaseLastCueMs_ = 0;
+    }
+    showcaseStatus_ = ShowcaseChapterLabel(ch);
+
+    switch (ch) {
+        case 0: {
+            // 0-9s: Footsteps across 5 surfaces (Stone -> Wood -> Metal -> Water -> Gravel) + Jump & Landing
+            const uint64_t rel = t - kChapters[0].startMs;
+            const S mats[5] = {S::Stone, S::Wood, S::Metal, S::Water, S::Gravel};
+            if (rel < 7400) {
+                const int seg = std::clamp<int>(static_cast<int>(rel / 1480), 0, 4);
+                const float speed = (rel < 1480) ? 160.0f : (rel < 4440 ? 240.0f : 560.0f);
+                const uint64_t stepGap = (speed > 400.0f) ? 310 : 480;
+                snap.groundSurface = mats[seg];
+                if (showcaseLastCueMs_ == 0 || nowMs - showcaseLastCueMs_ >= stepGap) {
+                    showcaseLastCueMs_ = nowMs;
+                    bsi_ds::GameEvent ev{E::Footstep, nowMs};
+                    ev.intParam = (showcaseCueStep_++ & 1);
+                    ev.param1 = bsi_ds::FootstepAtSpeed(speed).strength;
+                    ev.param2 = 1.0f;
+                    ev.surface = mats[seg];
+                    events.push_back(ev);
+                }
+            } else if (rel >= 7600 && showcaseCueStep_ < 100) {
+                showcaseCueStep_ = 100;
+                events.push_back({E::JumpTakeoff, nowMs});
+            } else if (rel >= 8250 && showcaseCueStep_ < 101) {
+                showcaseCueStep_ = 101;
+                bsi_ds::GameEvent land{E::GroundLanding, nowMs};
+                land.param1 = 0.72f;
+                land.surface = S::Metal;
+                events.push_back(land);
+            }
+            break;
+        }
+        case 1: {
+            // 9-14s: Procedural rain + subtle low ambient swell
+            const uint64_t rel = t - kChapters[1].startMs;
+            const float env = (rel < 1000) ? (rel / 1000.0f) : (rel > 4000 ? (5000 - rel) / 1000.0f : 1.0f);
+            outRain = std::clamp(env * 0.90f, 0.0f, 1.0f);
+            if (rel >= 2200 && showcaseCueStep_ == 0) {
+                showcaseCueStep_ = 1;
+                bsi_ds::GameEvent amb{E::VanillaRumbleAmbient, nowMs};
+                amb.param1 = 0.55f;
+                amb.param2 = 0.25f;
+                events.push_back(amb);
+            }
+            break;
+        }
+        case 2: {
+            // 14-23s: Pistol (normal -> low-ammo -> last round -> empty click -> reload) -> Shotgun -> MachineGun burst
+            const uint64_t rel = t - kChapters[2].startMs;
+            if (rel < 4400) {
+                snap.weapon = W::Pistol;
+                snap.weaponGeneration = 101;
+                snap.maxMagAmmo = 10;
+                snap.ammoInMag = 0;
+                if (rel < 2200) {
+                    if (showcaseCueStep_ < 4 && (!showcaseLastCueMs_ || nowMs - showcaseLastCueMs_ >= 480)) {
+                        showcaseLastCueMs_ = nowMs;
+                        const int remaining = 4 - ++showcaseCueStep_;
+                        bsi_ds::GameEvent ev{E::WeaponFired, nowMs, W::Pistol};
+                        ev.weaponGeneration = snap.weaponGeneration;
+                        ev.param3 = remaining / static_cast<float>(snap.maxMagAmmo);
+                        ev.intParam = remaining == 0 ? 2 : (remaining == 1 ? 1 : 0);
+                        events.push_back(ev);
+                    }
+                    snap.ammoInMag = 4 - showcaseCueStep_;
+                } else if (rel < 2850) {
+                    if (showcaseCueStep_ < 10) {
+                        showcaseCueStep_ = 10;
+                        events.push_back({E::WeaponDryFire, nowMs, W::Pistol});
+                    }
+                } else {
+                    snap.weaponReloading = (rel < 4100);
+                    if (rel >= 3450) snap.ammoInMag = snap.maxMagAmmo;
+                    if (showcaseCueStep_ < 11) {
+                        showcaseCueStep_ = 11;
+                        bsi_ds::GameEvent ev{E::ReloadStart, nowMs, W::Pistol};
+                        ev.intParam = 1;
+                        events.push_back(ev);
+                    } else if (rel >= 3450 && showcaseCueStep_ < 12) {
+                        showcaseCueStep_ = 12;
+                        bsi_ds::GameEvent ev{E::ReloadAmmoInsert, nowMs, W::Pistol};
+                        ev.intParam = 1;
+                        events.push_back(ev);
+                    } else if (rel >= 4100 && showcaseCueStep_ < 13) {
+                        showcaseCueStep_ = 13;
+                        bsi_ds::GameEvent ev{E::ReloadEnd, nowMs, W::Pistol};
+                        ev.intParam = 1;
+                        events.push_back(ev);
+                    }
+                }
+            } else if (rel < 6400) {
+                snap.weapon = W::Shotgun;
+                snap.weaponGeneration = 102;
+                snap.maxMagAmmo = 4;
+                snap.ammoInMag = 3;
+                if (rel >= 4700 && showcaseCueStep_ < 20) {
+                    showcaseCueStep_ = 20;
+                    bsi_ds::GameEvent ev{E::WeaponFired, nowMs, W::Shotgun};
+                    ev.weaponGeneration = 102;
+                    events.push_back(ev);
+                } else if (rel >= 5650 && showcaseCueStep_ < 21) {
+                    showcaseCueStep_ = 21;
+                    bsi_ds::GameEvent ev{E::WeaponFired, nowMs, W::Shotgun};
+                    ev.weaponGeneration = 102;
+                    events.push_back(ev);
+                }
+            } else {
+                snap.weapon = W::MachineGun;
+                snap.weaponGeneration = 103;
+                snap.maxMagAmmo = 35;
+                snap.ammoInMag = 24;
+                snap.weaponFiring = (rel < 8400);
+                if (snap.weaponFiring && (showcaseLastCueMs_ == 0 || nowMs - showcaseLastCueMs_ >= 100)) {
+                    showcaseLastCueMs_ = nowMs;
+                    bsi_ds::GameEvent ev{E::WeaponFired, nowMs, W::MachineGun};
+                    ev.weaponGeneration = 103;
+                    events.push_back(ev);
+                }
+            }
+            break;
+        }
+        case 3: {
+            // 23-30s: Left-hand Vigors (Shock Jockey -> Devil's Kiss charge + Trap Armed -> Salts Ready)
+            const uint64_t rel = t - kChapters[3].startMs;
+            if (rel < 2400) {
+                snap.vigor = V::ShockJockey;
+                if (rel >= 400 && showcaseCueStep_ < 1) {
+                    showcaseCueStep_ = 1;
+                    bsi_ds::GameEvent ev{E::VigorCast, nowMs};
+                    ev.vigor = V::ShockJockey;
+                    events.push_back(ev);
+                }
+            } else if (rel < 5600) {
+                snap.vigor = V::DevilsKiss;
+                snap.vigorHolding = (rel < 4600);
+                snap.vigorHoldSeconds = std::clamp(static_cast<float>(rel - 2400) / 1000.0f, 0.0f, 2.2f);
+                snap.vigorPreloadLevel = (rel >= 3500 && rel < 4600) ? 1 : 0;
+                if (rel >= 3500 && showcaseCueStep_ < 2) {
+                    showcaseCueStep_ = 2;
+                    bsi_ds::GameEvent ev{E::VigorTrapArmed, nowMs};
+                    ev.vigor = V::DevilsKiss;
+                    events.push_back(ev);
+                } else if (rel >= 4600 && showcaseCueStep_ < 3) {
+                    showcaseCueStep_ = 3;
+                    bsi_ds::GameEvent ev{E::VigorCast, nowMs};
+                    ev.vigor = V::DevilsKiss;
+                    ev.intParam = 1;
+                    events.push_back(ev);
+                }
+            } else {
+                snap.vigor = V::Undertow;
+                if (rel >= 5900 && showcaseCueStep_ < 4) {
+                    showcaseCueStep_ = 4;
+                    bsi_ds::GameEvent ev{E::SaltsReady, nowMs};
+                    ev.vigor = V::Undertow;
+                    events.push_back(ev);
+                }
+            }
+            break;
+        }
+        case 4: {
+            // 30-35s: Melee swing -> hit -> Sky-Line attach -> cruise & brake -> detach
+            const uint64_t rel = t - kChapters[4].startMs;
+            if (rel >= 200 && showcaseCueStep_ < 1) {
+                showcaseCueStep_ = 1;
+                events.push_back({E::MeleeSwing, nowMs});
+            } else if (rel >= 650 && showcaseCueStep_ < 2) {
+                showcaseCueStep_ = 2;
+                events.push_back({E::MeleeHit, nowMs});
+            } else if (rel >= 1500 && rel < 4400) {
+                snap.onSkyline = true;
+                snap.horizontalSpeedUu = (rel < 3000) ? 820.0f : 420.0f;
+                snap.skylineInputY = (rel >= 3000) ? -0.85f : 0.3f;
+                if (showcaseCueStep_ < 3) {
+                    showcaseCueStep_ = 3;
+                    events.push_back({E::SkylineAttach, nowMs});
+                }
+            } else if (rel >= 4400 && showcaseCueStep_ < 4) {
+                showcaseCueStep_ = 4;
+                events.push_back({E::SkylineDetach, nowMs});
+            }
+            break;
+        }
+        case 5: {
+            // 35-42s: 360 directional damage (Left -> Right Explosion -> Rear double-beat -> Shield Break) + Run&Gun sidechain
+            const uint64_t rel = t - kChapters[5].startMs;
+            snap.weapon = W::Pistol;
+            snap.weaponGeneration = 104;
+            if (rel >= 250 && showcaseCueStep_ < 1) {
+                showcaseCueStep_ = 1;
+                bsi_ds::GameEvent ev{E::DamageTaken, nowMs};
+                ev.param1 = 0.45f;
+                ev.damageKind = bsi_ds::DamageKind::Bullet;
+                ev.dirX = -1.0f;
+                ev.dirY = 0.0f;
+                events.push_back(ev);
+            } else if (rel >= 1450 && showcaseCueStep_ < 2) {
+                showcaseCueStep_ = 2;
+                bsi_ds::GameEvent ev{E::DamageTaken, nowMs};
+                ev.param1 = 0.80f;
+                ev.damageKind = bsi_ds::DamageKind::Explosion;
+                ev.dirX = 0.90f;
+                ev.dirY = 0.25f;
+                events.push_back(ev);
+            } else if (rel >= 2800 && showcaseCueStep_ < 3) {
+                showcaseCueStep_ = 3;
+                bsi_ds::GameEvent ev{E::DamageTaken, nowMs};
+                ev.param1 = 0.55f;
+                ev.damageKind = bsi_ds::DamageKind::Melee;
+                ev.dirX = 0.0f;
+                ev.dirY = -1.0f; // Rear double-beat warning!
+                events.push_back(ev);
+            } else if (rel >= 4000 && showcaseCueStep_ < 4) {
+                showcaseCueStep_ = 4;
+                snap.shieldBroken = true;
+                events.push_back({E::ShieldBreak, nowMs});
+            } else if (rel >= 5000) {
+                // Concurrent sprinting + shooting demonstrates per-hand sidechain ducking!
+                if (nowMs - showcaseLastCueMs_ >= 340) {
+                    showcaseLastCueMs_ = nowMs;
+                    bsi_ds::GameEvent step{E::Footstep, nowMs};
+                    step.intParam = 0; // Left grip keeps locomotion alive!
+                    step.param1 = bsi_ds::FootstepAtSpeed(580.0f).strength;
+                    step.param2 = 1.0f;
+                    step.surface = S::Metal;
+                    events.push_back(step);
+                    bsi_ds::GameEvent shot{E::WeaponFired, nowMs, W::Pistol};
+                    shot.weaponGeneration = 104;
+                    events.push_back(shot);
+                }
+            }
+            break;
+        }
+        case 6:
+        default:
+            // 42-45s: Gentle shield recharge shimmer & clean finish
+            snap.shieldRecharging = true;
+            if (showcaseCueStep_ == 0) {
+                showcaseCueStep_ = 1;
+                events.push_back({E::ShieldRechargeStart, nowMs});
+            }
+            break;
+    }
+}
+
 void LiveControllerSession::Tick(uint64_t nowMs, bool gameRunning, uint32_t gamePid) {
     std::lock_guard<std::mutex> lock(outputMutex_);
     if (!initialized_) return;
     if (launchWait_.Pending(gameRunning, nowMs)) return;
-    if (liveExpired_) {
-        liveExpired_ = false;
-        sandbox_.liveOutputActive = false;
-        sandbox_.weaponAutoFiring = false;
-        pendingEvents_.clear();
-    }
+    if (liveExpired_) CancelPreviewLocked();
 
     if (gameRunning) {
         if (!yieldedToGame_) {
-            // Game launched externally while GUI was open: drop offline handles cleanly without stepping on the game.
             StopOffline(false);
             yieldedToGame_ = true;
         }
@@ -274,7 +745,6 @@ void LiveControllerSession::Tick(uint64_t nowMs, bool gameRunning, uint32_t game
         return;
     }
 
-    // Game is not running: resume offline sandbox & close telemetry reader
     telemetryFresh_ = false;
     if (telemetryReader_.IsConnected()) {
         telemetryReader_.Close();
@@ -291,7 +761,14 @@ void LiveControllerSession::Tick(uint64_t nowMs, bool gameRunning, uint32_t game
     routeEpoch_ = io.epoch;
     auto caps = io.caps;
     if (binding_ != caps.binding) {
-        if (routeBound_ && !bsi_ds::SameInputDevice(binding_, caps.binding)) pendingEvents_.clear();
+        if (routeBound_ && !bsi_ds::SameInputDevice(binding_, caps.binding)) {
+            CancelPreviewLocked();
+            // The I/O thread already retired the previous route. Do not send
+            // the old session's reset or preview to the replacement device.
+            output_ = {};
+            prevLiveOutputActive_ = false;
+            engine_->ResetState();
+        }
         binding_ = caps.binding;
         routeBound_ = !binding_.hidPath.empty() || io.Connected();
         inputBridge_->SetBinding(binding_);
@@ -299,53 +776,63 @@ void LiveControllerSession::Tick(uint64_t nowMs, bool gameRunning, uint32_t game
     }
     if (reconnected) engine_->OutputChanged();
     if (output_.Expired(GetTickCount64())) {
-        if (output_.live) {
-            sandbox_.liveOutputActive = false;
-            sandbox_.weaponAutoFiring = false;
-            pendingEvents_.clear();
-        }
+        if (output_.live) CancelPreviewLocked();
         ResetOutput(false);
     }
 
-    // Always compute live preview trigger/lightbar curves so the visual graph stays updated even before Live Output is enabled.
-    const bsi_ds::GameStateSnapshot snap = BuildSandboxSnapshot(nowMs);
-    previewRight_ = cfg_.enableWeaponTriggers
-                        ? bsi_ds::BuildWeaponTrigger(snap, sandbox_.weaponAutoFiring, false, cfg_)
-                        : bsi_ds::TriggerCommand::MakeOff();
-    previewLeft_ = cfg_.enableVigorTriggers
-                       ? bsi_ds::BuildVigorTrigger(snap, cfg_)
-                       : bsi_ds::TriggerCommand::MakeOff();
-    if (sandbox_.customLightbar) {
-        previewLightbar_.r = static_cast<uint8_t>(std::clamp(sandbox_.customLightbarRgb[0] * 255.0f, 0.0f, 255.0f));
-        previewLightbar_.g = static_cast<uint8_t>(std::clamp(sandbox_.customLightbarRgb[1] * 255.0f, 0.0f, 255.0f));
-        previewLightbar_.b = static_cast<uint8_t>(std::clamp(sandbox_.customLightbarRgb[2] * 255.0f, 0.0f, 255.0f));
-        previewLightbar_.brightness = static_cast<uint8_t>(std::clamp(cfg_.lightbarBrightness, 0, 255));
-    } else {
-        const auto vc = bsi_ds::VigorThemeColor(sandbox_.vigor);
-        previewLightbar_.r = vc.r;
-        previewLightbar_.g = vc.g;
-        previewLightbar_.b = vc.b;
-        previewLightbar_.brightness = static_cast<uint8_t>(std::clamp(cfg_.lightbarBrightness, 0, 255));
+    // Track sandbox weapon switch so mag capacity & generation mirror live gameplay
+    if (sandbox_.weapon != lastSandboxWeapon_) {
+        lastSandboxWeapon_ = sandbox_.weapon;
+        sandboxAmmoInMag_ = RealisticMagCapacity(sandbox_.weapon);
+        ++sandboxWeaponGen_;
     }
 
-    // Synthesize periodic fire events when "Auto Fire Test" is held ON
-    if (sandbox_.liveOutputActive && sandbox_.weaponAutoFiring && !sandbox_.weaponEmptyMag && !sandbox_.weaponReloading) {
-        const uint64_t intervalMs = bsi_ds::IsAutomaticWeapon(sandbox_.weapon) ? 105 : 260;
-        if (nowMs - lastAutoFireShotMs_ >= intervalMs) {
-            lastAutoFireShotMs_ = nowMs;
-            bsi_ds::GameEvent shot{};
-            shot.type = bsi_ds::GameEventType::WeaponFired;
-            shot.timestampMs = nowMs;
-            shot.weapon = sandbox_.weapon;
-            pendingEvents_.push_back(shot);
+    bsi_ds::GameStateSnapshot snap = BuildSandboxSnapshot(nowMs);
+    bsi_ds::ModConfig activeCfg = cfg_;
+    float rainMix = std::clamp(sandbox_.rainLevel, 0.0f, 1.0f);
+
+    if (showcaseRunning_) {
+        StepShowcase(nowMs, snap, pendingEvents_, rainMix, activeCfg);
+        if (!showcaseRunning_) return;
+    } else {
+        // Compute static preview curves ONLY when live output is off (when live is ON, engine_ owns real curves!)
+        if (!sandbox_.liveOutputActive) {
+            previewRight_ = cfg_.enableWeaponTriggers
+                                ? bsi_ds::BuildWeaponTrigger(snap, sandbox_.weaponAutoFiring, false, cfg_)
+                                : bsi_ds::TriggerCommand::MakeOff();
+            previewLeft_ = cfg_.enableVigorTriggers
+                               ? bsi_ds::BuildVigorTrigger(snap, cfg_)
+                               : bsi_ds::TriggerCommand::MakeOff();
+            if (sandbox_.customLightbar) {
+                previewLightbar_.r = static_cast<uint8_t>(std::clamp(sandbox_.customLightbarRgb[0] * 255.0f, 0.0f, 255.0f));
+                previewLightbar_.g = static_cast<uint8_t>(std::clamp(sandbox_.customLightbarRgb[1] * 255.0f, 0.0f, 255.0f));
+                previewLightbar_.b = static_cast<uint8_t>(std::clamp(sandbox_.customLightbarRgb[2] * 255.0f, 0.0f, 255.0f));
+                previewLightbar_.brightness = static_cast<uint8_t>(std::clamp(cfg_.lightbarBrightness, 0, 255));
+            } else {
+                const auto vc = bsi_ds::VigorThemeColor(sandbox_.vigor);
+                previewLightbar_.r = vc.r;
+                previewLightbar_.g = vc.g;
+                previewLightbar_.b = vc.b;
+                previewLightbar_.brightness = static_cast<uint8_t>(std::clamp(cfg_.lightbarBrightness, 0, 255));
+            }
+        }
+
+        // Synthesize realistic-cadence fire events when "Auto Fire Test" is ON
+        if (sandbox_.liveOutputActive && sandbox_.weaponAutoFiring && !sandbox_.weaponEmptyMag && !sandbox_.weaponReloading) {
+            const uint64_t intervalMs = RealisticFireIntervalMs(sandbox_.weapon);
+            if (nowMs - lastAutoFireShotMs_ >= intervalMs) {
+                lastAutoFireShotMs_ = nowMs;
+                QueueTestEvent(bsi_ds::GameEventType::WeaponFired);
+            }
         }
     }
 
     if (!cfg_.enabled) {
+        showcaseRunning_ = false;
         sandbox_.liveOutputActive = false;
         pendingEvents_.clear();
     }
-    const bool live = sandbox_.liveOutputActive;
+    const bool live = sandbox_.liveOutputActive || showcaseRunning_;
     if (!live && prevLiveOutputActive_) ResetOutput(false);
     if (live && !prevLiveOutputActive_) {
         if (engine_) engine_->ResetState();
@@ -357,7 +844,6 @@ void LiveControllerSession::Tick(uint64_t nowMs, bool gameRunning, uint32_t game
     const bool hasOneShot = !pendingEvents_.empty();
     if (!live && !hasOneShot) return;
 
-    // Throttle continuous output ticks to ~60Hz
     if (!hasOneShot && (nowMs - lastSandboxTickMs_ < 16) && !reconnected && !forceSync_) {
         return;
     }
@@ -367,9 +853,12 @@ void LiveControllerSession::Tick(uint64_t nowMs, bool gameRunning, uint32_t game
         ev.timestampMs = nowMs;
     }
 
-    bsi_ds::NormalizeEventBatch(pendingEvents_);
     const auto state = live ? snap : PulseSnapshot(snap);
-    caps.usesDirectAudioHaptics = audioHaptics_->SubmitEventsAndState(state, pendingEvents_, cfg_, nowMs);
+    const bool menuPreview = std::any_of(pendingEvents_.begin(), pendingEvents_.end(),
+        [](const auto& event) { return bsi_ds::IsNavigation(event.type); });
+    const auto mode = menuPreview ? bsi_ds::immersion::Mode::Menu : bsi_ds::immersion::Mode::Gameplay;
+    pipeline_.Prepare(pendingEvents_, activeCfg, mode, nowMs, live ? rainMix : 0.0f);
+    caps.usesDirectAudioHaptics = pipeline_.Submit(*audioHaptics_, state, activeCfg, nowMs, reconnected);
     if (caps.usesDirectAudioHaptics) {
         caps.supportsHdHaptics = true;
         ArmOutput(live, false);
@@ -381,12 +870,18 @@ void LiveControllerSession::Tick(uint64_t nowMs, bool gameRunning, uint32_t game
     const bool wantSync = reconnected || forceSync_;
     forceSync_ = false;
 
+    if (engine_) {
+        engine_->UpdateConfig(activeCfg);
+    }
     if (engine_ && engine_->Tick(state, pendingEvents_, nowMs, wantSync, caps, frame)) {
         if (!live) {
             frame = PulseOnly(frame);
-        } else if (sandbox_.customLightbar && cfg_.enableLightbar) {
+        } else if (!showcaseRunning_ && sandbox_.customLightbar && activeCfg.enableLightbar) {
             frame.hasLightbar = true;
-            frame.lightbar = previewLightbar_;
+            frame.lightbar.r = static_cast<uint8_t>(std::clamp(sandbox_.customLightbarRgb[0] * 255.0f, 0.0f, 255.0f));
+            frame.lightbar.g = static_cast<uint8_t>(std::clamp(sandbox_.customLightbarRgb[1] * 255.0f, 0.0f, 255.0f));
+            frame.lightbar.b = static_cast<uint8_t>(std::clamp(sandbox_.customLightbarRgb[2] * 255.0f, 0.0f, 255.0f));
+            frame.lightbar.brightness = static_cast<uint8_t>(std::clamp(activeCfg.lightbarBrightness, 0, 255));
         }
         if (frame.hasLeftTrigger) previewLeft_ = frame.leftTrigger;
         if (frame.hasRightTrigger) previewRight_ = frame.rightTrigger;
@@ -398,11 +893,6 @@ void LiveControllerSession::Tick(uint64_t nowMs, bool gameRunning, uint32_t game
         if (frameHasWork && transport_ && (io.Connected() || frame.resetToUserProfile)) {
             if (transport_->Submit(frame, io.epoch)) ArmOutput(live, true, frame.haptic.durationMs);
         }
-    } else if (sandbox_.liveOutputActive && sandbox_.customLightbar && cfg_.enableLightbar && wantSync && transport_) {
-        bsi_ds::ControllerOutputFrame lbFrame{};
-        lbFrame.hasLightbar = true;
-        lbFrame.lightbar = previewLightbar_;
-        if (transport_->Submit(lbFrame, io.epoch)) ArmOutput(true, true);
     }
 
     pendingEvents_.clear();
@@ -431,6 +921,10 @@ bool LiveControllerSession::OfflineAudioMuted() const {
     return audioHaptics_ && audioHaptics_->IsMutedOrSilent();
 }
 
+uint8_t LiveControllerSession::OfflineAudioVolumePercent() const {
+    return audioHaptics_ ? audioHaptics_->EndpointVolumePercent() : 255;
+}
+
 bsi_ds::LiveTelemetryData LiveControllerSession::OfflineDiagnostics() const {
     std::lock_guard<std::mutex> lock(outputMutex_);
     bsi_ds::LiveTelemetryData td{};
@@ -442,6 +936,8 @@ bsi_ds::LiveTelemetryData LiveControllerSession::OfflineDiagnostics() const {
     td.inputBridgeConnected = OfflineInputBridgeConnected();
     td.outputConfirmed = io.confirmed && io.Responsive(GetTickCount64());
     td.usesDirectAudioHaptics = OfflineAudioActive();
+    td.audioEndpointVolume = OfflineAudioVolumePercent();
+    td.audioEndpointMuted = OfflineAudioMuted() ? 1 : 0;
     td.failedWrites = io.failedWrites;
     td.expiredPulses = io.expiredPulses;
     td.eventToAck = io.eventToAck;
@@ -514,6 +1010,7 @@ const char* TriggerModeLabel(bsi_ds::TriggerEffectMode mode) {
         case bsi_ds::TriggerEffectMode::MultiplePositionFeedback: return "多段二道火 (MultiPos)";
         case bsi_ds::TriggerEffectMode::MultiplePositionVibration: return "多段震动 (MultiVib)";
         case bsi_ds::TriggerEffectMode::Bow: return "弓弦张力 (Bow)";
+        case bsi_ds::TriggerEffectMode::Machine: return "双频机械脉冲 (Machine)";
         default: return "未知";
     }
 }
@@ -559,7 +1056,23 @@ const char* GameEventLabel(bsi_ds::GameEventType type) {
         case bsi_ds::GameEventType::MenuBack: return "菜单返回";
         case bsi_ds::GameEventType::Footstep: return "脚步";
         case bsi_ds::GameEventType::Interaction: return "探索与交互";
+        case bsi_ds::GameEventType::JumpTakeoff: return "起跳蹬地";
+        case bsi_ds::GameEventType::SaltsReady: return "盐值就绪";
+        case bsi_ds::GameEventType::VigorTrapArmed: return "异能陷阱就绪";
         default: return "事件";
+    }
+}
+
+const char* ShowcaseChapterLabel(int chapter) {
+    switch (chapter) {
+        case 0: return "1/7 脚步层次与 5 种材质（石/木/铁/水/碎石）";
+        case 1: return "2/7 程序化雨滴与环境氛围";
+        case 2: return "3/7 枪械差异 · 低弹药提示 · 空仓与换弹";
+        case 3: return "4/7 左手异能蓄力 · 陷阱就绪 · 灯条联动";
+        case 4: return "5/7 天钩近战命中 · 天轨滑行与刹车";
+        case 5: return "6/7 360° 方向受击 · 破盾 · 跑打分握把混音";
+        case 6: return "7/7 护盾充能与平滑复位";
+        default: return "手感演示";
     }
 }
 
@@ -590,7 +1103,7 @@ void SampleTriggerResistanceCurve(const bsi_ds::TriggerCommand& cmd, float outZo
             break;
         }
         case bsi_ds::TriggerEffectMode::SlopeFeedback: {
-            const int s = std::clamp(cmd.params[0], 0, 9);
+            const int s = std::clamp(cmd.params[0], 0, 8);
             const int e = std::clamp(cmd.params[1], s + 1, 9);
             const float sStr = static_cast<float>(std::clamp(cmd.params[2], 0, 8));
             const float eStr = static_cast<float>(std::clamp(cmd.params[3], 0, 8));
@@ -613,10 +1126,20 @@ void SampleTriggerResistanceCurve(const bsi_ds::TriggerCommand& cmd, float outZo
             break;
         }
         case bsi_ds::TriggerEffectMode::Bow: {
-            const int s = std::clamp(cmd.params[0], 0, 9);
-            const int e = std::clamp(cmd.params[1], s, 9);
+            const int s = std::clamp(cmd.params[0], 0, 8);
+            const int e = std::clamp(cmd.params[1], s + 1, 9);
             const float f = static_cast<float>(std::clamp(cmd.params[2], 0, 8));
-            for (int i = s; i <= e; ++i) outZones[i] = f;
+            const float snap = static_cast<float>(std::clamp(cmd.params[3], 0, 8));
+            for (int i = s; i < e; ++i) outZones[i] = f;
+            outZones[e] = std::max(f, snap);
+            break;
+        }
+        case bsi_ds::TriggerEffectMode::Machine: {
+            const int s = std::clamp(cmd.params[0], 0, 8);
+            const int e = std::clamp(cmd.params[1], s + 1, 9);
+            const float a = static_cast<float>(std::clamp(cmd.params[2], 0, 7));
+            const float b = static_cast<float>(std::clamp(cmd.params[3], 0, 7));
+            for (int i = s; i <= e; ++i) outZones[i] = ((i - s) % 2 == 0) ? a : b;
             break;
         }
     }

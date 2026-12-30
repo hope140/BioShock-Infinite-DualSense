@@ -16,7 +16,7 @@ constexpr int EventRank(GameEventType type) {
     switch (type) {
         case None: return 0;
         case Footstep: case VanillaRumbleAmbient: case AmbientStop: return 1;
-        case Interaction: return 2;
+        case Interaction: case JumpTakeoff: case SaltsReady: case VigorTrapArmed: return 2;
         case VigorChargeStart: case VigorChargeEnd: case MeleeSwing: return 2;
         case WeaponFired: case VigorCast: case VigorShieldRelease:
         case DamageTaken: case MeleeHit: return 4;
@@ -40,8 +40,51 @@ constexpr bool IsNavigation(GameEventType type) {
     return type == MenuNavigate || type == MenuConfirm || type == MenuBack;
 }
 
-// Normalize once before the ordinary and four-channel paths diverge. Keep genuine
-// shots even when they share a clock tick (burst weapons and low-resolution clocks).
+// Polyphonic 4-channel normalization: preserves footsteps, jumps, interactions and
+// combat shots together so the 8-bus per-hand mixer handles spatial separation instead
+// of deleting locomotion events. Still coalesces ambient levels and deduplicates same-swing
+// melee / Return-to-Sender double events.
+inline uint32_t NormalizeEventBatchForAudio(std::vector<GameEvent>& events) {
+    if (events.empty()) return 0;
+    using enum GameEventType;
+    const auto original = events.size();
+    uint32_t present = 0;
+    const auto bit = [](GameEventType type) {
+        const auto index = static_cast<unsigned>(type);
+        return index < 32 ? (1u << index) : 0u;
+    };
+    static_assert(static_cast<unsigned>(VigorTrapArmed) < 32);
+    size_t ambient = original;
+    bool foreground = false;
+    for (size_t i = 0; i < original; ++i) {
+        const auto& e = events[i];
+        if (AmbientLevel(e.type)) ambient = i;
+        else if (e.type != None) {
+            present |= bit(e.type);
+            // The game may submit its motor copy before or after the same hit.
+            // Keep independent footfalls and pickups, but never layer the copy.
+            if (HasDiscretePulse(e.type) && EventRank(e.type) >= 2 &&
+                e.type != Interaction && !IsNavigation(e.type)) foreground = true;
+        }
+    }
+    const bool hasRtsRelease = (present & bit(VigorShieldRelease)) != 0;
+    size_t used = 0;
+    for (size_t i = 0; i < original; ++i) {
+        const auto& e = events[i];
+        if (e.type == None) continue;
+        if (AmbientLevel(e.type) && (i != ambient || (foreground && e.type != AmbientStop))) continue;
+        if (e.type == MeleeSwing && (present & (bit(MeleeMiss) | bit(MeleeHit) | bit(MeleeExecution)))) continue;
+        if (e.type == MeleeHit && (present & bit(MeleeMiss))) continue;
+        if (hasRtsRelease && e.type == VigorCast && e.vigor == VigorCategory::ReturnToSender) continue;
+        if (used != i) events[used] = e;
+        ++used;
+    }
+    events.resize(used);
+    return static_cast<uint32_t>(original - used);
+}
+
+// Single-motor / DSX arbitration path. Preserves genuine burst shots while suppressing
+// competing low-priority cues that a single motor cannot layer cleanly.
 inline uint32_t NormalizeEventBatch(std::vector<GameEvent>& events) {
     if (events.empty()) return 0;
     using enum GameEventType;
@@ -51,7 +94,7 @@ inline uint32_t NormalizeEventBatch(std::vector<GameEvent>& events) {
         const auto index = static_cast<unsigned>(type);
         return index < 32 ? (1u << index) : 0u;
     };
-    static_assert(static_cast<unsigned>(Interaction) < 32);
+    static_assert(static_cast<unsigned>(VigorTrapArmed) < 32);
     bool explicitPulse = false;
     size_t interaction = original;
     size_t ambient = original;
@@ -66,6 +109,7 @@ inline uint32_t NormalizeEventBatch(std::vector<GameEvent>& events) {
             present |= bit(e.type);
         }
     }
+    const bool hasRtsRelease = (present & bit(VigorShieldRelease)) != 0;
     size_t used = 0;
     for (size_t i = 0; i < original; ++i) {
         const auto& e = events[i];
@@ -77,6 +121,7 @@ inline uint32_t NormalizeEventBatch(std::vector<GameEvent>& events) {
         // A miss marker is direct evidence. A hit inferred from the same swing
         // must not be rendered as a second independent voice.
         if (e.type == MeleeHit && (present & bit(MeleeMiss))) continue;
+        if (hasRtsRelease && e.type == VigorCast && e.vigor == VigorCategory::ReturnToSender) continue;
         if (used != i) events[used] = e;
         ++used;
     }

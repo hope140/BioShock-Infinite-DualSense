@@ -9,6 +9,35 @@
 - 找不到标准 Windows Kits 头文件目录时，脚本会尝试使用本地 NuGet 缓存中的 `Microsoft.Windows.SDK.CPP` 和同版本 `Microsoft.Windows.SDK.CPP.x86`。脚本不会自动下载 SDK。
 - MinHook 和 Dear ImGui 所需源码已经放在 [third_party](../third_party/)。不需要额外拉取子模块。
 
+## 在新电脑上继续开发
+
+当前开发版本为 [V1.1.0](../VERSION)，目标为 Windows 版 Steam Build `26635214`。安装上面的构建工具和 Git 后，在 PowerShell 中进入准备存放项目的目录。
+
+```powershell
+git clone --branch main --single-branch https://github.com/hope140/BioShock-Infinite-DualSense.git
+Set-Location BioShock-Infinite-DualSense
+Get-Content .\VERSION
+git log -1 --oneline
+```
+
+已有本地副本时，先执行 `git status`。工作区干净并确认当前分支为 `main` 后，用 `git pull --ff-only origin main` 更新。
+
+在仓库根目录运行下列命令。每一步成功后再继续。全量构建已包含测试程序，此处直接运行该程序，避免重复编译。
+
+```powershell
+.\scripts\build.ps1
+.\build\bsi_dualsense_tests.exe --offline
+.\scripts\Test_HapticBench.ps1
+.\scripts\Test_Stability.ps1
+.\scripts\Test_Deployment.ps1
+.\scripts\package.ps1 -SkipBuild
+.\scripts\Test_Package.ps1
+```
+
+这组命令不会启动游戏、访问实体手柄或安装到真实游戏目录。进程测试使用独立宿主和本地模拟服务，运行前先退出游戏。包测试会在隐藏窗口绘制控制中心。完成后可在 `dist` 取到 `BioShock-Infinite-DualSense-V1.1.0-win32.zip` 和同名 `.sha256` 文件。
+
+下一阶段请对照[离线基准与回归记录](VALIDATION-1.1.0.md)和[实机清单](ROADMAP.md)。重点确认脚步材质识别、换枪首发、战斗切入菜单、天轨刹车和退出复位。若已有旧版 INI，保留配置升级后需显式选择「原生沉浸」才能体验新版默认力度。
+
 ## 构建
 
 在项目根目录运行以下命令。
@@ -42,7 +71,7 @@
 
 第二条命令在 `build` 下创建临时 Steam 库。它使用编译好的代理文件、占位游戏和模拟的配置及存档，替换测试副本中的 Steam 目录查询，禁止部署时启动其他程序。覆盖 VDF 库发现、错误路径拒绝、备份、切换、保留配置更新、重复卸载和第三方代理冲突。还检查中文和特殊字符路径、占用、孤立备份、多版本升级、同版本重装、组件缺失与篡改、版本回滚和中断后重试。当前版本使用本地编译的二进制，历史版本以测试文件模拟。
 
-第三条命令需要先完成全量构建。它在临时目录用测试进程加载真实 DLL，覆盖禁用启动、版本不匹配和主动关闭。真实看门狗针对本机回环 UDP 模拟服务检查进程异常退出、已复位退出及目标变化。两项脚本均会清理自己的临时目录。运行时请退出游戏，避免占用遥测。以上检查不验证真实游戏加载或手柄体感。
+第三条命令需要先完成全量构建。它在临时目录用测试进程加载真实 DLL，覆盖禁用启动、版本不匹配、主动关闭以及不调用关闭接口的宿主正常退出。真实看门狗针对本机回环 UDP 模拟服务检查进程异常退出、已复位退出及目标变化。两项脚本均会清理自己的临时目录。运行时请退出游戏，避免占用遥测。以上检查不验证真实游戏加载或手柄体感。
 
 | 测试组 | 内容 | 离线覆盖 |
 | --- | --- | --- |
@@ -58,11 +87,16 @@
 
 ### 测试代码索引
 
+- [演示时序与复位](../src/tests/showcase.h)覆盖试机中断、A/B 零强度和最后一发。[原生触觉回归](../src/tests/native_upgrades.h)覆盖扳机编码、装填、材质、方向受击、扬声器及触摸板。
 - [设备选择](../src/tests/hid_identity.h)、[传输路由](../src/tests/routing.h)、[音频端点状态](../src/tests/audio_health.h)与[异步通信](../src/tests/controller_io.h)覆盖多设备、热插拔、超时和复位归属。
 - [游戏状态采集](../src/tests/event_capture.h)、[事件排序](../src/tests/event_pipeline.h)与[反馈状态](../src/tests/feedback_state.h)覆盖主线和 DLC 的模拟装备组合、武器槽、最后一发、近战、护盾、天轨和剧情状态。
 - [菜单与移动](../src/tests/exploration.h)验证 USB 和蓝牙模拟输入、列表项变化、脚步同步与估算回退。[交互测试](../src/tests/interactions.h)验证物资增加、装备切换、动作状态和重复通知合并。
 - [握把波形](../src/tests/immersive_audio.h)检查左右分离、释放、限幅与菜单轻触。[游戏声音分析](../src/tests/game_audio_capture.h)只用内存合成样本。
 - [配置保护](../src/tests/config_guard.h)、[诊断与隐私](../src/tests/diagnostics.h)和[延迟统计](../src/tests/latency_stats.h)覆盖文件冲突、撤销、诊断摘要和时间戳。
+
+## 默认手感基准
+
+运行 `scripts/Test_HapticBench.ps1` 编译独立的 48 kHz 内存波形测试。它核对菜单、脚步材质、枪械、异能、方向受击、雨滴及连续滑行等效果。持续场景取第 6 秒的均方根振幅，单次动作比较峰值、左右分离、频谱和直流偏移。百分比以数字满量程为基准，无法替代实体手柄试机。
 
 ## 手感输出对照
 
@@ -97,7 +131,7 @@
 
 1. [打包脚本](../scripts/package.ps1) 默认进行全量构建。刚完成完整构建时可用 `-SkipBuild`。脚本检查五个二进制的版本和构建时间，按[文件清单](../scripts/release_files.ps1)打包。若模板与审核过的默认配置不一致则停止。确实需要更新模板时，复核所有默认值和隐私字段，再更新打包脚本内按 UTF-8、LF 计算的模板摘要。
 2. 产物为 `dist/BioShock-Infinite-DualSense-V<版本>-win32.zip` 和同名 `.zip.sha256`。包内 `README.md` 来自 [PLAYER.md](../PLAYER.md)，`SHA256SUMS.txt` 列出其余全部文件。校验可发现内容变化，不能证明发布者身份。保留文件来源和可信的外部摘要。
-3. [验证脚本](../scripts/Test_Package.ps1) 核对 ZIP 摘要、单根目录、精确文件列表、路径安全与本地构建一致性。在含中文、空格、方括号和单引号的临时目录解压，检查安装脚本能否识别所有组件，再运行包内默认离线套件。控制中心以 `--smoke-test` 隐藏运行，加载模板并绘制五个页面，跳过游戏目录发现、日志监控和控制器初始化。加上 `--compact` 后，还会在窄窗内向设置卡片注入模拟滚轮事件，核对整页滚动和底部保存栏的位置。最后修改临时副本的 INI，确认校验拒绝它。
+3. [验证脚本](../scripts/Test_Package.ps1) 核对 ZIP 摘要、单根目录、精确文件列表、路径安全与本地构建一致性。在含中文、空格、方括号和单引号的临时目录解压，逐项对比配置参考与安装模板的默认值，检查安装脚本能否识别所有组件，再运行包内默认离线套件。控制中心以 `--smoke-test` 隐藏运行，加载模板并绘制五个页面，跳过游戏目录发现、日志监控和控制器初始化。加上 `--compact` 后，还会在窄窗内向设置卡片注入模拟滚轮事件，核对整页滚动和底部保存栏的位置。最后修改临时副本的 INI，确认校验拒绝它。
 4. 更新发布前，在空目录复验源码构建并执行上述脚本。再对照[实测清单](ROADMAP.md)记录实机结果。打包和测试都不执行上传。
 
 ### 核对发行包许可

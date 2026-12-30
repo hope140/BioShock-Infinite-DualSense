@@ -41,7 +41,8 @@ void TestEventCapture() {
     CHECK(!capture::ValidHand(&gun, &melee, nullptr, &pawn, &alternate, Hand::Gun, Hand::Gun));
     CHECK(!capture::ValidHand(&gun, &melee, nullptr, &pawn, &pawn, Hand::Gun, Hand::Vigor));
     CHECK(!capture::ValidHand(&gun, &melee, nullptr, &pawn, &pawn, Hand::Unknown, Hand::Gun));
-    CHECK(!capture::CanInspectMelee(ModConfig{}.enableDetailedMelee, true, true, &melee, &pawn, &pawn));
+    CHECK(capture::CanInspectMelee(ModConfig{}.enableDetailedMelee, true, true, &melee, &pawn, &pawn));
+    CHECK(!capture::CanInspectMelee(false, true, true, &melee, &pawn, &pawn));
     CHECK(!capture::CanInspectMelee(true, false, false, &melee, &pawn, &pawn));
     CHECK(!capture::CanInspectMelee(true, true, true, &melee, &pawn, &alternate));
     CHECK(!capture::CanInspectMelee(true, true, true, nullptr, &pawn, &pawn));

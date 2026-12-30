@@ -27,6 +27,8 @@ inline void Filter(std::vector<GameEvent>& events, Mode mode, const ModConfig& c
         if (AmbientLevel(e.type)) return !c.translateAmbientRumble || c.ambientHapticsGain <= 0;
         if (mode != Mode::Gameplay) return true;
         if (e.type == GameEventType::Interaction) return !c.enableInteractions || c.interactionGain <= 0;
+        if (e.type == GameEventType::JumpTakeoff)
+            return (!c.enableFootsteps || c.footstepGain <= 0) && (!c.enableInteractions || c.interactionGain <= 0);
         return e.type == GameEventType::Footstep && (!c.enableFootsteps || c.footstepGain <= 0);
     });
 }

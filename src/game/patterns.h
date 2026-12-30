@@ -41,6 +41,7 @@ inline constexpr uint32_t kFNameEntryWideBit          = 0x01;
 inline constexpr size_t   kFNameMaxChars              = 1024;
 inline constexpr size_t   kFNameTextBufMin            = 64;
 
+inline constexpr uint32_t kUObjectNameIndexOffset      = 0x18;
 inline constexpr uint32_t kUObjectClassOffset          = 0x20;
 inline constexpr uint32_t kUObjectArchetypeOffset      = 0x24;
 inline constexpr uint32_t kFindFunctionVtableOffset    = 0x54;
@@ -51,11 +52,14 @@ inline constexpr uint32_t kActorProcessEventRva        = 0x368240;
 
 // ---- APlayerController / AXPawn / AXInventoryManager / AXWeapon / AXRechargeShield offsets ----
 inline constexpr uint32_t kPcPawnOffset              = 0x1FC;
+inline constexpr uint32_t kPcTBarStickYOffset        = 0x860; // float TBarProcessedYStick in [-1.0, +1.0]
 inline constexpr uint32_t kActorLocationOffset       = 0x044;
 inline constexpr uint32_t kActorPhysicsOffset        = 0x084; // 1=Walking, 2=Falling, 4=Flying, 0x11=Skyline/TBar
 inline constexpr uint32_t kPawnHealthOffset          = 0x2AC; // float (APawn::GetPawnHealth)
 inline constexpr uint32_t kPawnInventoryMgrOffset    = 0x314; // AXInventoryManager*
 inline constexpr uint32_t kPawnDeadFlagsOffset       = 0x824; // bit 0 = bIsDead (AXPawn::IsAlive)
+inline constexpr uint32_t kPawnFloorPhysMatOffset    = 0x15F0; // UPhysicalMaterial* updated by UpdateFloorTrace
+inline constexpr uint32_t kPawnTBarDynSpeedOffset    = 0x50A0; // float DynamicSpeedOffset on Sky-Line
 
 inline constexpr uint32_t kMgrMeleeSlotOffset        = 0x1FC; // AXWeaponDedicatedMelee*
 inline constexpr uint32_t kMgrRhIndexOffset          = 0x2A0; // uint32 index into +0x1FC[]
@@ -63,13 +67,22 @@ inline constexpr uint32_t kMgrLhIndexOffset          = 0x2A8; // uint32 index in
 inline constexpr uint32_t kMgrMaxSlotIndex           = 0x23;
 
 inline constexpr uint32_t kWeaponFireModeOffset      = 0x3E0; // uint8 current fire mode (0=tap, 1=alt/trap)
+inline constexpr uint32_t kWeaponPreloadStateOffset  = 0x3E3; // uint8 == 5 while vigor preloading trap
 inline constexpr uint32_t kWeaponUsesOwnAmmoOffset   = 0x3E7; // uint8 !=0 for gun, ==0 for vigor (uses pawn Salts)
 inline constexpr uint32_t kWeaponFlagsOffset         = 0x3F4; // bit 0x4/0x10 firing, 0x4000 reloading, 0x400000 zoomed
+inline constexpr uint32_t kWeaponPreloadLevelOffset  = 0x74C; // int32 ChargeUpLevel (>= 1 when trap armed)
 inline constexpr uint32_t kWeaponAmmoCountOffset     = 0x7C4; // int32 mag rounds (when UsesOwnAmmo != 0)
 inline constexpr uint32_t kWeaponSpareAmmoOffset     = 0x7EC; // int32 reserve rounds
 inline constexpr uint32_t kWeaponMaxChargeOffset     = 0xC60; // float max heat/spin
 inline constexpr uint32_t kWeaponCurChargeOffset     = 0xC6C; // float current heat/spin
 inline constexpr uint32_t kWeaponOwnerPawnOffset     = 0xD88; // AXPawn*
+
+// FXDamageInfo layout passed to AXPlayerController::OnPlayerTookDamage (0x6F18B0, ret 4)
+inline constexpr uint32_t kDmgInfoTypeOffset         = 0x00; // UXDamageType*
+inline constexpr uint32_t kDmgInfoCauserOffset       = 0x08; // AActor*
+inline constexpr uint32_t kDmgInfoOriginOffset       = 0x0C; // FVector DamageOrigin
+inline constexpr uint32_t kDmgInfoHitLocOffset       = 0x1C; // FVector HitLocation
+inline constexpr uint32_t kDmgInfoAmountOffset       = 0x44; // float DamageAmount
 
 inline constexpr uint32_t kShieldOwnerPawnOffset     = 0x1FC; // AXPawn* on AXRechargeShield
 inline constexpr uint32_t kShieldStateFlagsOffset    = 0x2C8; // bit 0x2 discharged, 0x4 recharging
@@ -103,6 +116,9 @@ inline constexpr uint32_t kPcMeleeExecRva                 = 0x707B00; // ret 0
 inline constexpr uint32_t kPcGroundToTBarRva              = 0x707BA0; // ret 0
 inline constexpr uint32_t kPcTBarToGroundRva              = 0x707E30; // ret 0
 inline constexpr uint32_t kPcOnPlayerLeftSkylineRva       = 0x6F17E0; // ret 0
+inline constexpr uint32_t kPcOnPlayerTookDamageRva        = 0x6F18B0; // ret 4 (AXPlayerController::OnPlayerTookDamage)
+inline constexpr uint32_t kMeleePerformRva                = 0x833480; // ret 0 (AXWeaponDedicatedMelee::PerformMeleeAtView)
+inline constexpr uint32_t kMeleeMissRva                   = 0x834890; // ret 0 (AXWeaponDedicatedMelee::SetMeleeMissFireTime)
 inline constexpr uint32_t kPcIsInPauseScreenFlowRva       = 0x6EF100; // ret 0
 inline constexpr uint32_t kPcIsLoadingMovieShowingRva     = 0x6EF150; // ret 0
 inline constexpr uint32_t kRtsOnShieldDestroyedRva        = 0x83C9D0; // ret 0

@@ -17,11 +17,26 @@
 
 namespace bsi_ds {
 
-// Pure deterministic polyphonic voice-coil DSP synthesizer (48 kHz stereo Left/Right grip).
-// Zero Win32/WASAPI coupling so every waveform, envelope, stereo separation, and polyphonic mix
-// is 100% unit-testable offline.
+// Relative mixing priorities, independent of the physical output channels.
+enum class HapticBus : uint8_t {
+    Ambient = 20,
+    Continuous = 40,
+    Locomotion = 55,
+    Mechanical = 70,
+    SecondaryCombat = 85,
+    PrimaryCombat = 90,
+    Critical = 100,
+};
+
+// Pure deterministic polyphonic voice-coil DSP synthesizer (48 kHz stereo Left/Right grip
+// + optional opt-in ch0/ch1 controller speaker accents).
+// Zero Win32/WASAPI coupling so every waveform, envelope, stereo separation, biquad filter,
+// and 8-bus polyphonic mix is 100% unit-testable offline.
 struct HapticSynthVoice {
     bool active = false;
+    HapticBus bus = HapticBus::PrimaryCombat;
+    bool isWeaponVoice = false;
+
     float elapsedSec = 0.0f;
     float durationSec = 0.08f;
     float attackSec = 0.004f;
@@ -31,29 +46,69 @@ struct HapticSynthVoice {
     float freqEndHz = 60.0f;
     float phase = 0.0f;
 
-    // Optional secondary harmonic / transient click layer (e.g. firing pin snap, shield glass crack)
+    // Optional secondary harmonic / transient click layer (e.g. firing pin snap, shield crack)
     float clickFreqHz = 0.0f;
     float clickDurationSec = 0.0f;
     float clickAmp = 0.0f;
     float clickPhase = 0.0f;
 
-    // Optional filtered noise layer (muzzle blast, flames, ice crackle, explosion, Sky-Line grit)
+    // Optional Stage 2 delayed mechanical/aftershock layer (slide return, rocket thrust, rear double-beat)
+    float stage2DelaySec = 0.0f;
+    float stage2DurationSec = 0.0f;
+    float stage2FreqStartHz = 0.0f;
+    float stage2FreqEndHz = 0.0f;
+    float stage2Amp = 0.0f;
+    float stage2Phase = 0.0f;
+
+    // Optional 2nd-order Butterworth LPF filtered noise layer (strictly band-limited <= 340 Hz)
     float noiseAmp = 0.0f;
+    float noiseCutoffHz = 320.0f;
+    float noiseLpAlpha = 0.25f; // legacy field retained for struct compatibility
     float noiseLpState = 0.0f;
-    float noiseLpAlpha = 0.25f;
+    float bqX1 = 0.0f, bqX2 = 0.0f, bqY1 = 0.0f, bqY2 = 0.0f;
+    float bqB0 = 0.0f, bqB1 = 0.0f, bqB2 = 0.0f, bqA1 = 0.0f, bqA2 = 0.0f;
+    float bqSampleRate = 0.0f;
 
     // Independent Left / Right DualSense grip gains (0.0 .. 1.0)
     float leftGain = 0.0f;
     float rightGain = 0.0f;
+
+    // Optional Haas cross-grip propagation delay (0..8 ms) applied to the weaker grip
+    float contraDelayMs = 0.0f;
+    bool delayLeftGrip = false;
+
+    // Optional smooth voice fade-out (3 ms stealing / 10 ms weapon-switch clear)
+    float fadeOutSec = 0.0f;
+    float fadeOutElapsed = 0.0f;
+};
+
+struct SpeakerAccentVoice {
+    bool active = false;
+    float elapsedSec = 0.0f;
+    float durationSec = 0.0f;
+    float freqStartHz = 0.0f;
+    float freqEndHz = 0.0f;
+    float amp = 0.0f;
+    float phase = 0.0f;
 };
 
 class DualSenseHapticSynth {
 public:
-    static constexpr int kMaxVoices = 16;
+    static constexpr int kMaxVoices = 24;
+    static constexpr int kMaxSpeakerVoices = 4;
 
     void Reset();
 
-    // Adds a single synthesized voice (evicts quietest/oldest if all 16 slots are full).
+    // Smooth 12 ms fade-out before resetting (zero pop on pause / mode change).
+    void BeginSoftSilence();
+
+    // Smoothly fades active weapon recoil tails (~10 ms) when switching guns.
+    void FadeWeaponVoices();
+
+    // Opt-in DualSense built-in USB speaker accents (ch0/ch1). Strictly 0.0f when disabled.
+    void SetSpeakerOptions(bool enabled, int gainPercent);
+
+    // Adds a single synthesized voice (smart bus-priority voice stealing when full).
     void AddVoice(const HapticSynthVoice& voice);
 
     // Translates a rich gameplay event into bespoke multi-layer Left/Right grip HD voice(s).
@@ -66,8 +121,8 @@ public:
     void SetEnvironment(float lowLeft, float lowRight, float rain);
 
     // Renders `frameCount` stereo grip samples into interleaved 4-channel float buffer:
-    //   ch0 = 0.0f (Speaker L - always silent)
-    //   ch1 = 0.0f (Speaker R - always silent)
+    //   ch0 = Speaker L (strictly 0.0f unless opt-in controller speaker enabled)
+    //   ch1 = Speaker R (strictly 0.0f unless opt-in controller speaker enabled)
     //   ch2 = Left Grip HD Voice-Coil (-1.0 .. +1.0)
     //   ch3 = Right Grip HD Voice-Coil (-1.0 .. +1.0)
     // Returns peak amplitude rendered (0.0 when completely silent).
@@ -76,15 +131,52 @@ public:
     int ActiveVoiceCount() const;
 
 private:
+    static constexpr size_t kHaasSize = 512;
+    static constexpr size_t kHaasMask = kHaasSize - 1;
+
+    void StartFreshLayer();
+    void SelectWeapon(WeaponCategory weapon, uint32_t generation);
     float NextNoise();
+    void AddSpeakerAccent(float f0, float f1, float durSec, float amp);
+
     audio::ImmersiveSynth immersive_;
 
     std::array<HapticSynthVoice, kMaxVoices> voices_{};
+    std::array<SpeakerAccentVoice, kMaxSpeakerVoices> speakerVoices_{};
     uint32_t rngState_ = 0x13579BDFu;
+
+    bool speakerEnabled_ = false;
+    float speakerGain_ = 0.0f;
+
+    // Cross-grip Haas propagation ring buffer (0..10 ms at 48 kHz)
+    std::array<float, kHaasSize> haasL_{};
+    std::array<float, kHaasSize> haasR_{};
+    size_t haasIdx_ = 0;
+
+    // Smoothed combat/continuous envelopes for per-hand sidechain ducking
+    float combatEnvL_ = 0.0f;
+    float combatEnvR_ = 0.0f;
+    float contEnvL_ = 0.0f;
+    float contEnvR_ = 0.0f;
+
+    // Three-second RMS tracker for rail and held vigor textures
+    float contRmsSq_ = 0.0f;
+
+    // 20 Hz DC blocker states (applied strictly to tactile buses)
+    float dcPrevInL_ = 0.0f, dcPrevOutL_ = 0.0f;
+    float dcPrevInR_ = 0.0f, dcPrevOutR_ = 0.0f;
+
+    // 12 ms soft-silence fade state
+    bool softFadeActive_ = false;
+    float softFadeGain_ = 1.0f;
+    // On an interrupted fade only the last sample crosses the boundary.
+    std::array<float, 3> lastSample_{}, bridgeSample_{};
+    float bridgeRemaining_ = 0.0f;
 
     // Continuous Sky-Line & Vigor-hold phase/filter state
     bool skylineActive_ = false;
     float skylineSpeedNorm_ = 0.0f;
+    float skylineBrakeNorm_ = 0.0f;
     float skylinePhase1_ = 0.0f;
     float skylinePhase2_ = 0.0f;
     float skylineClickTimer_ = 0.0f;
@@ -95,17 +187,21 @@ private:
     VigorCategory vigorHoldCat_ = VigorCategory::None;
     float vigorHoldCharge_ = 0.0f;
     float vigorHoldPhase_ = 0.0f;
+    float vigorHoldModPhase_ = 0.0f;
     float vigorHoldGain_ = 0.0f;
     float vigorEnvGain_ = 0.0f;
 
     uint64_t lastHeartbeatMs_ = 0;
     uint64_t lastGameEventMs_ = 0;
+    WeaponCategory lastSubmittedWeapon_ = WeaponCategory::None;
+    uint32_t lastWeaponGeneration_ = 0;
 };
 
 // Native Windows WASAPI 4-channel DualSense HD Haptics engine.
 // Automatically locates the physical USB DualSense 4-channel audio endpoint (VID_054C & PID_0CE6/0DF2),
 // opens it in WASAPI SHARED mode (coexists cleanly with DSX & never alters user's default audio output),
-// and streams 48 kHz polyphonic voice-coil waveforms exclusively to Channels 2 & 3 (Left/Right grips).
+// preferring low-latency IAudioClient3 + MMCSS Pro Audio when available, and streams 48 kHz polyphonic
+// voice-coil waveforms to Channels 2 & 3 (Left/Right grips) and opt-in accents to Channels 0 & 1.
 class DualSenseAudioHaptics {
 public:
     DualSenseAudioHaptics() = default;
@@ -121,17 +217,18 @@ public:
     bool IsActive() const;
     bool IsPhysicalUsbEndpoint() const { return isPhysicalUsb_.load(std::memory_order_acquire); }
     bool IsMutedOrSilent() const { return mutedOrSilent_.load(std::memory_order_acquire); }
+    uint8_t EndpointVolumePercent() const { return endpointVolumePercent_.load(std::memory_order_acquire); }
     std::string EndpointName() const;
     LatencySummary EventToBuffer() const;
 
-    // Thread-safe event & continuous state submission from the 125 Hz worker loop.
+    // Thread-safe event & continuous state submission from the worker loop.
     // False requests DSX/HID fallback for this batch.
     bool SubmitEventsAndState(const GameStateSnapshot& st,
                               const std::vector<GameEvent>& events,
                               const ModConfig& cfg,
                               uint64_t nowMs,
                               float lowLeft = 0, float lowRight = 0, float rain = 0);
-    void SilenceAll();
+    void SilenceAll(bool softFade = false);
 
 private:
     void AudioLoop();
@@ -144,6 +241,7 @@ private:
     std::atomic<uint64_t> generation_{0};
     std::atomic<bool> isPhysicalUsb_{false};
     std::atomic<bool> mutedOrSilent_{false};
+    std::atomic<uint8_t> endpointVolumePercent_{255};
     DeviceBinding binding_{};
     bool matchedContainer_ = false; // protected by synthMtx_
 

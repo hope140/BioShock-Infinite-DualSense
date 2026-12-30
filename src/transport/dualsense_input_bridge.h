@@ -52,7 +52,8 @@ bool ParseDualSenseInputReport(const uint8_t* report,
                                bool touchpadClickAsBack,
                                int stickDeadzone,
                                BridgedXInputGamepad& outGamepad,
-                               bool isBluetoothDevice = false);
+                               bool isBluetoothDevice = false,
+                               bool touchpadSplitClick = false);
 
 // Read-only DualSense -> XInput input bridge.
 // Opens Sony DualSense (including DSX+ Virtual USB DualSense in Wireless Native mode)
@@ -65,8 +66,8 @@ public:
     DualSenseInputBridge() = default;
     ~DualSenseInputBridge();
 
-    void Start(bool touchpadClickAsBack, int stickDeadzone);
-    void UpdateOptions(bool touchpadClickAsBack, int stickDeadzone);
+    void Start(bool touchpadClickAsBack, int stickDeadzone, bool touchpadSplitClick = false);
+    void UpdateOptions(bool touchpadClickAsBack, int stickDeadzone, bool touchpadSplitClick = false);
     void Stop();
     void SetBinding(const DeviceBinding& binding);
 
@@ -79,6 +80,7 @@ private:
     void InvalidateState();
     std::atomic<bool> running_{false};
     std::atomic<bool> touchpadAsBack_{true};
+    std::atomic<bool> touchpadSplitClick_{false};
     std::atomic<int> stickDeadzone_{0};
     std::atomic<uint64_t> reportsRead_{0};
 

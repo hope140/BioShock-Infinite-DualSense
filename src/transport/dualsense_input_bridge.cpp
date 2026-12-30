@@ -103,13 +103,16 @@ bool ParseDualSenseInputReport(const uint8_t* report,
                                bool touchpadClickAsBack,
                                int stickDeadzone,
                                BridgedXInputGamepad& outGamepad,
-                               bool isBluetoothDevice) {
+                               bool isBluetoothDevice,
+                               bool touchpadSplitClick) {
     if (!report || len < 10) return false;
 
     const uint8_t reportId = report[0];
     uint8_t lx = 128, ly = 128, rx = 128, ry = 128;
     uint8_t l2 = 0, r2 = 0;
     uint8_t b0 = 0x08, b1 = 0, b2 = 0;
+    bool hasTouch0 = false;
+    uint16_t touch0X = 0;
 
     if (reportId == 0x31 && len >= 12) {
         // Bluetooth extended 78-byte report (report[1] is BT header, payload shifted by +1)
@@ -122,6 +125,11 @@ bool ParseDualSenseInputReport(const uint8_t* report,
         b0 = report[9];
         b1 = report[10];
         b2 = report[11];
+        if (len >= 38 && (report[34] & 0x80u) == 0u) {
+            hasTouch0 = true;
+            touch0X = static_cast<uint16_t>(report[35]) |
+                      static_cast<uint16_t>((report[36] & 0x0Fu) << 8);
+        }
     } else if (reportId == 0x01 && (len == 10 || isBluetoothDevice)) {
         // Bluetooth legacy short 10-byte report (Windows HID pads ReadFile buffer to 78B on BT!)
         lx = report[1];
@@ -145,6 +153,11 @@ bool ParseDualSenseInputReport(const uint8_t* report,
         b0 = report[8];
         b1 = report[9];
         b2 = report[10];
+        if (len >= 37 && (report[33] & 0x80u) == 0u) {
+            hasTouch0 = true;
+            touch0X = static_cast<uint16_t>(report[34]) |
+                      static_cast<uint16_t>((report[35] & 0x0Fu) << 8);
+        }
     } else {
         return false;
     }
@@ -162,8 +175,14 @@ bool ParseDualSenseInputReport(const uint8_t* report,
     if (b1 & 0x40) buttons |= kXiLeftThumb;     // L3       -> LS
     if (b1 & 0x80) buttons |= kXiRightThumb;    // R3       -> RS
 
-    if (touchpadClickAsBack && (b2 & 0x02)) {
-        buttons |= kXiBack;                     // Touchpad Click -> Back (Map / Gear)
+    if (b2 & 0x02) {
+        if (touchpadSplitClick) {
+            // DualSense touchpad X spans 0..1919; left half -> Back, right half -> Start.
+            if (hasTouch0 && touch0X >= 960u) buttons |= kXiStart;
+            else buttons |= kXiBack;
+        } else if (touchpadClickAsBack) {
+            buttons |= kXiBack;                 // Touchpad Click -> Back (Map / Gear)
+        }
     }
 
     outGamepad.wButtons = buttons;
@@ -202,9 +221,10 @@ DualSenseInputBridge::~DualSenseInputBridge() {
     Stop();
 }
 
-void DualSenseInputBridge::Start(bool touchpadClickAsBack, int stickDeadzone) {
+void DualSenseInputBridge::Start(bool touchpadClickAsBack, int stickDeadzone, bool touchpadSplitClick) {
     if (running_.exchange(true)) return;
     touchpadAsBack_.store(touchpadClickAsBack, std::memory_order_relaxed);
+    touchpadSplitClick_.store(touchpadSplitClick, std::memory_order_relaxed);
     stickDeadzone_.store(std::clamp(stickDeadzone, 0, 12000), std::memory_order_relaxed);
 
     std::lock_guard<std::mutex> lock(stateMtx_);
@@ -220,8 +240,9 @@ void DualSenseInputBridge::Start(bool touchpadClickAsBack, int stickDeadzone) {
     readerThread_ = std::thread(&DualSenseInputBridge::ReaderLoop, this);
 }
 
-void DualSenseInputBridge::UpdateOptions(bool touchpadClickAsBack, int stickDeadzone) {
+void DualSenseInputBridge::UpdateOptions(bool touchpadClickAsBack, int stickDeadzone, bool touchpadSplitClick) {
     touchpadAsBack_.store(touchpadClickAsBack, std::memory_order_relaxed);
+    touchpadSplitClick_.store(touchpadSplitClick, std::memory_order_relaxed);
     stickDeadzone_.store(std::clamp(stickDeadzone, 0, 12000), std::memory_order_relaxed);
 }
 
@@ -335,7 +356,8 @@ void DualSenseInputBridge::ReaderLoop() {
                                               touchpadAsBack_.load(std::memory_order_relaxed),
                                               stickDeadzone_.load(std::memory_order_relaxed),
                                               parsed,
-                                              isBtDevice)) {
+                                              isBtDevice,
+                                              touchpadSplitClick_.load(std::memory_order_relaxed))) {
                     gotAnyReport = true;
                     lastValidMs = GetTickCount64();
                     std::lock_guard<std::mutex> lk(stateMtx_);

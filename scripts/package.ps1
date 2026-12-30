@@ -52,7 +52,7 @@ try {
             # Ignore only Git's LF/CRLF conversion. Review and update this pin for intentional changes.
             $normalized = [Text.Encoding]::UTF8.GetString($data).Replace([string][char]13 + [char]10, [string][char]10)
             $pin = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($normalized))).Replace('-','')
-            if ($pin -ne '166a7a18177a183799bc3055859d136d3f4027b0e6132520fef7abb62849fc71') {
+            if ($pin -ne 'fb7053c56c89a1a0cba95e8e92a92add7f23c97ead6507c2b297b88683454ff0') {
                 throw 'The installation template differs from the reviewed defaults. Do not ship personal settings.'
             }
         }

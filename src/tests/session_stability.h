@@ -1,5 +1,34 @@
 #pragma once
 
+// A normal process exit does not call the optional cooperative shutdown
+// export. Keep this child restricted to the disabled scratch fixture.
+int RunExitHost() {
+    using namespace bsi_ds;
+    wchar_t file[MAX_PATH]{};
+    const auto size = GetModuleFileNameW(nullptr, file, MAX_PATH);
+    if (!size || size >= MAX_PATH) return 21;
+    auto path = std::wstring(file);
+    const auto dir = path.substr(0, path.find_last_of(L"\\/") + 1);
+    if (dir.find(L"\\BSI-Test-") == std::wstring::npos) return 22;
+    ModConfig cfg{};
+    if (!LoadConfigFromFile(dir + L"bsi_dualsense.ini", cfg) || cfg.enabled || cfg.enableWatchdog ||
+        cfg.enableDualSenseXInputBridge || cfg.usbAudioHaptics != UsbAudioHapticsMode::Off) return 23;
+    if (!SetEnvironmentVariableW(L"LOCALAPPDATA", dir.c_str())) return 24;
+    if (!LoadLibraryW((dir + L"BSIDualSense.dll").c_str())) return 25;
+    TelemetryReader reader;
+    LiveTelemetryData td{};
+    const auto deadline = GetTickCount64() + 3000;
+    const auto logPath = dir + L"BSIDualSense\\bsi_dualsense.log";
+    while (GetTickCount64() < deadline) {
+        WIN32_FILE_ATTRIBUTE_DATA log{};
+        if (reader.TryConnect() && reader.Read(td) && td.gamePid == GetCurrentProcessId() &&
+            !td.modEnabled && GetFileAttributesExW(logPath.c_str(), GetFileExInfoStandard, &log) &&
+            log.nFileSizeLow > 0) return 0;
+        Sleep(10);
+    }
+    return 26;
+}
+
 // Separate from --offline. Run in a scratch copy of the build so the log, INI
 // and mock host have no interaction with a running game or the user's settings.
 void TestIsolatedProcesses() {
@@ -80,6 +109,27 @@ void TestIsolatedProcesses() {
     cfg.usbAudioHaptics = UsbAudioHapticsMode::Off;
     cfg.enableWatchdog = false;
     if (!SaveConfigToFile(ini, cfg)) { CHECK(false); return; }
+    {
+        auto cmd = L"\"" + host + L"\" --offline-exit-host";
+        PROCESS_INFORMATION pi{};
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        const bool launched = CreateProcessW(host.c_str(), cmd.data(), nullptr, nullptr, FALSE,
+                                              CREATE_NO_WINDOW, nullptr, dir.c_str(), &si, &pi) != FALSE;
+        CHECK(launched);
+        if (!launched) return;
+        CloseHandle(pi.hThread);
+        const DWORD result = WaitForSingleObject(pi.hProcess, 6000);
+        CHECK(result == WAIT_OBJECT_0);
+        if (result != WAIT_OBJECT_0) {
+            TerminateProcess(pi.hProcess, 27);
+            WaitForSingleObject(pi.hProcess, 2000);
+        }
+        DWORD code{};
+        CHECK(GetExitCodeProcess(pi.hProcess, &code) && code == 0);
+        std::printf("Direct DLL host exit: 0x%08lX\n", code);
+        CloseHandle(pi.hProcess);
+    }
     for (int run = 0; run < 2; ++run) {
         HMODULE dll = LoadLibraryW(module.c_str());
         CHECK(dll != nullptr);

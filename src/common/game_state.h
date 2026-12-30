@@ -39,20 +39,43 @@ enum class VigorCategory : uint8_t {
     GenericVigor,    // Safe fallback for unknown vigors
 };
 
+enum class SurfaceMaterial : uint8_t {
+    Default = 0,
+    Stone,
+    Wood,
+    Metal,
+    Carpet,
+    Dirt,
+    Grass,
+    Gravel,
+    Water,
+    Stairs,
+};
+
+enum class DamageKind : uint8_t {
+    Generic = 0,
+    Bullet,
+    Explosion,
+    Fire,
+    Shock,
+    Melee,
+    Fall,
+};
+
 enum class GameEventType : uint8_t {
     None = 0,
-    WeaponFired,           // Real bullet fired (ConsumeAmmo / StandardFire on gun)
+    WeaponFired,           // Real bullet fired (ConsumeAmmo / StandardFire on gun); intParam: 0=norm, 1=penultimate, 2=empty; param3=lowAmmoRatio
     WeaponDryFire,         // Trigger pulled with 0 rounds in mag
-    ReloadStart,           // Weapon started reload
-    ReloadAmmoInsert,      // Magazine or shell inserted (ReloadAmmo)
-    ReloadEnd,             // Reload finished or cancelled
+    ReloadStart,           // Weapon started reload (intParam: 1=empty reload, 0=tactical reload)
+    ReloadAmmoInsert,      // Magazine or shell inserted (ReloadAmmo; intParam=inserted count)
+    ReloadEnd,             // Reload finished or cancelled (intParam: 1=completed, 0=cancelled)
     VigorCast,             // Real vigor cast / trap thrown / release (ConsumeAmmo on vigor)
     VigorNoSalts,          // L2 pressed without enough salts
     VigorChargeStart,      // L2 vigor hold / charge / shield started
-    VigorChargeEnd,        // L2 vigor hold / charge / shield ended
+    VigorChargeEnd,        // L2 vigor hold / charge / shield ended (intParam: 1=cancelled, 0=released)
     VigorShieldRelease,    // Return to Sender shield dropped / projectile released
-    DamageTaken,           // Health reduced (param1 = damageFraction 0..1)
-    ShieldAbsorb,          // Shield absorbed hit (param1 = absorbFraction 0..1)
+    DamageTaken,           // Health reduced (param1 = damageFraction 0..1; dirX/dirY = player-relative direction)
+    ShieldAbsorb,          // Shield absorbed hit (param1 = absorbFraction 0..1; dirX/dirY optional)
     ShieldBreak,           // Shield fully discharged (AXRechargeShield::OnDischarge)
     ShieldRechargeStart,   // Shield began recharging (AXRechargeShield::OnRecharge)
     MeleeSwing,            // Sky-Hook melee swing started
@@ -61,12 +84,15 @@ enum class GameEventType : uint8_t {
     MeleeExecution,        // Sky-Hook melee execution started
     SkylineAttach,         // Latched onto Sky-Line / Freight Hook
     SkylineDetach,         // Jumped / detached from Sky-Line
-    GroundLanding,         // Landed from fall (param1 = impactIntensity 0..1)
+    GroundLanding,         // Landed from fall (param1 = impactIntensity 0..1; surface = ground material)
     VanillaRumbleAmbient,  // Un-attributed explosion / environmental rumble (param1=left 0..1, param2=right 0..1)
     MenuNavigate, MenuConfirm, MenuBack,
-    Footstep,              // param1=strength, param2=1 for player effect (0 for estimate), intParam=side
+    Footstep,              // param1=strength, param2=1 for player effect (0 for estimate), intParam=side, surface=material
     AmbientStop,           // Release only the ambient layer, never a combat event
     Interaction,           // intParam = InteractionKind, four-channel grip cue only
+    JumpTakeoff,           // Dedicated jump takeoff (never muted by combat or disabled interactions)
+    SaltsReady,            // Salts recovered across castable threshold (false -> true)
+    VigorTrapArmed,        // Vigor trap/preload armed threshold reached
 };
 
 enum class InteractionKind : int32_t {
@@ -83,6 +109,11 @@ struct GameEvent {
     float param2 = 0.0f;
     int32_t intParam = 0;
     uint32_t weaponGeneration = 0; // Zero when the producer cannot identify a specific equipped instance.
+    SurfaceMaterial surface = SurfaceMaterial::Default;
+    DamageKind damageKind = DamageKind::Generic;
+    float dirX = 0.0f;   // Player-relative horizontal direction: -1=left, +1=right (0,0 = non-directional)
+    float dirY = 0.0f;   // Player-relative horizontal direction: +1=front, -1=back
+    float param3 = 0.0f; // Extra continuous cue parameter (e.g. remaining mag ratio 0..1 on WeaponFired)
 };
 
 struct GameStateSnapshot {
@@ -129,7 +160,14 @@ struct GameStateSnapshot {
     // Movement / Environment
     bool onSkyline = false;
     bool isFalling = false;
-    float horizontalSpeedUu = 0.0f;  // UU/s for Sky-Line speed modulation
+    bool isCrouched = false;
+    bool isOnStairs = false;
+    float horizontalSpeedUu = 0.0f;  // UU/s for Sky-Line & locomotion modulation
+    float verticalSpeedUu = 0.0f;    // UU/s signed vertical velocity (+up, -down)
+    float skylineInputY = 0.0f;      // [-1..+1] real T-Bar stick (<0 brake, >0 boost)
+    float skylineAccelDelta = 0.0f;  // live DynamicSpeedOffset on Sky-Line
+    int32_t vigorPreloadLevel = 0;   // real AXWeapon preload/charge level (>0 = trap/preload armed)
+    SurfaceMaterial groundSurface = SurfaceMaterial::Default;
 
     // Live raw XInput pad snapshot (read-only)
     uint8_t rawLeftTrigger = 0;
