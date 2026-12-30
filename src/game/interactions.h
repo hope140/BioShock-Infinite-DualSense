@@ -132,11 +132,14 @@ public:
         zoomed_ = s.weaponZoomed;
     }
 
-    GameEvent Take(uint64_t now) {
+    GameEvent Take(uint64_t now, bool waitingForCatch = false) {
         if (!first_ || now < first_) return {};
         // Give higher-specificity effects a short window to replace generic
         // UI feedback. No queue of delayed pickup clicks is ever replayed.
         if (best_ <= K::Pickup && now - first_ < 40) return {};
+        // A resource delta can arrive one sample before the catch enters
+        // perform. Hold only that family, and release on cancellation.
+        if (waitingForCatch && best_ >= K::Pickup && best_ <= K::Ammo && now-first_ < 60) return {};
         const auto at = first_;
         first_ = 0;
         if (now - at > 90) return {};

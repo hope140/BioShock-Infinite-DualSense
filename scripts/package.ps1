@@ -3,7 +3,7 @@
     Build a local Win32 package from an explicit file list. No deployment or network step.
 #>
 [CmdletBinding()]
-param([switch]$SkipBuild)
+param([switch]$SkipBuild, [switch]$ScenePreview)
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'release_files.ps1')
@@ -12,6 +12,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $version = [IO.File]::ReadAllText((Join-Path $root 'VERSION')).Trim()
 if ($version -notmatch '^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$') { throw 'Invalid VERSION.' }
 $name = "BioShock-Infinite-DualSense-V$version"
+if ($ScenePreview) { $name += '-ScenePreview' }
 $dist = Join-Path $root 'dist'
 [void][IO.Directory]::CreateDirectory($dist)
 if ((Get-Item -LiteralPath $dist -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
@@ -52,8 +53,16 @@ try {
             # Ignore only Git's LF/CRLF conversion. Review and update this pin for intentional changes.
             $normalized = [Text.Encoding]::UTF8.GetString($data).Replace([string][char]13 + [char]10, [string][char]10)
             $pin = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($normalized))).Replace('-','')
-            if ($pin -ne 'fb7053c56c89a1a0cba95e8e92a92add7f23c97ead6507c2b297b88683454ff0') {
+            if ($pin -ne '11dfbd303c036c9976074722467aff39ebae934c9d5b2751f77670cf0a09e42b') {
                 throw 'The installation template differs from the reviewed defaults. Do not ship personal settings.'
+            }
+            if ($ScenePreview) {
+                # Enable only the scene layer in the separate local trial package.
+                # Validate the normal template first and leave it untouched on disk.
+                $template = [Text.Encoding]::UTF8.GetString($data)
+                $setting = '(?m)^enable_scene_haptics = 0(?=\r?$)'
+                if ([regex]::Matches($template, $setting).Count -ne 1) { throw 'Missing scene setting.' }
+                $data = [Text.Encoding]::UTF8.GetBytes(($template -replace $setting, 'enable_scene_haptics = 1'))
             }
         }
         $payload[$file] = $data

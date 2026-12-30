@@ -280,6 +280,10 @@ static bool ParseConfigEntries(const std::string& text, ModConfig& cfg) {
             cfg.interactionGain = ParseInt(val, cfg.interactionGain, 0, 100);
         } else if (key == "ambient_haptics_gain") {
             cfg.ambientHapticsGain = ParseInt(val, cfg.ambientHapticsGain, 0, 100);
+        } else if (key == "enable_scene_haptics") {
+            cfg.enableSceneHaptics = ParseBool(val, cfg.enableSceneHaptics);
+        } else if (key == "scene_haptics_gain") {
+            cfg.sceneHapticsGain = ParseInt(val, cfg.sceneHapticsGain, 0, 100);
         } else if (key == "enable_rain_haptics") {
             cfg.enableRainHaptics = ParseBool(val, cfg.enableRainHaptics);
         } else if (key == "rain_haptics_gain") {
@@ -387,6 +391,8 @@ std::string RenderConfigText(const ModConfig& cfg, const std::string& existingTe
         { "Features", "enable_interactions", fmtBool(cfg.enableInteractions) },
         { "Features", "interaction_gain", std::to_string(std::clamp(cfg.interactionGain, 0, 100)) },
         { "Features", "ambient_haptics_gain", std::to_string(std::clamp(cfg.ambientHapticsGain, 0, 100)) },
+        { "Features", "enable_scene_haptics", fmtBool(cfg.enableSceneHaptics) },
+        { "Features", "scene_haptics_gain", std::to_string(std::clamp(cfg.sceneHapticsGain, 0, 100)) },
         { "Features", "enable_rain_haptics", fmtBool(cfg.enableRainHaptics) },
         { "Features", "rain_haptics_gain", std::to_string(std::clamp(cfg.rainHapticsGain, 0, 100)) },
         { "Features", "enable_audio_haptics_supplement", fmtBool(cfg.enableAudioHapticsSupplement) },

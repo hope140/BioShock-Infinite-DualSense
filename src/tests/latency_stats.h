@@ -46,9 +46,9 @@ void TestLatencyStats() {
         void Shutdown() override {}
     };
     auto until = [](auto ready) {
-        const auto limit = GetTickCount64() + 3000;
+        const auto limit = bsi_ds::FeedbackNowMs() + 3000;
         while (!ready()) {
-            if (GetTickCount64() >= limit) return false;
+            if (bsi_ds::FeedbackNowMs() >= limit) return false;
             Sleep(1);
         }
         return true;
@@ -75,7 +75,7 @@ void TestLatencyStats() {
     pulse.hasHapticPulse = true;
     pulse.haptic.durationMs = 100;
     pulse.haptic.priority = 80;
-    pulse.hapticEventMs = GetTickCount64() - 25;
+    pulse.hapticEventMs = bsi_ds::FeedbackNowMs() - 25;
     const auto source = pulse.hapticEventMs;
     CHECK(io.Submit(pulse, epoch));
     pulse.haptic.priority = 10;
@@ -91,7 +91,7 @@ void TestLatencyStats() {
     CHECK(io.Submit(pulse, epoch)); // no event timestamp, still a valid output write
     CHECK(until([&] { return io.Snapshot().queueToAck.count == 2; }));
     CHECK(io.Snapshot().eventToAck.count == 1);
-    pulse.hapticEventMs = GetTickCount64() + 10000;
+    pulse.hapticEventMs = bsi_ds::FeedbackNowMs() + 10000;
     CHECK(io.Submit(pulse, epoch)); // a future timestamp cannot underflow a duration
     CHECK(until([&] { return io.Snapshot().queueToAck.count == 3; }));
     CHECK(io.Snapshot().eventToAck.count == 1);

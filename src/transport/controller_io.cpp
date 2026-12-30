@@ -1,4 +1,5 @@
 #include "transport/controller_io.h"
+#include "common/feedback_clock.h"
 
 #include <windows.h>
 #include <algorithm>
@@ -116,7 +117,7 @@ bool ControllerIo::Submit(const ControllerOutputFrame& frame, uint64_t epoch) {
     if (!frame.hasLeftTrigger && !frame.hasRightTrigger && !frame.hasLightbar && !frame.hasPlayerLed &&
         !frame.stopHaptics && !frame.hasHapticPulse && !(frame.hasAudioRouting && frame.audioRoutingGain > 0))
         return false;
-    const uint64_t now = GetTickCount64();
+    const uint64_t now = bsi_ds::FeedbackNowMs();
     if (!hasPending_) {
         // Coalescing preserves the first accepted enqueue time for this batch.
         pendingSince_ = now;
@@ -194,7 +195,7 @@ void ControllerIo::Run() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(25));
                 resetOk = manager_->ResetController(); // probe the same identity again
             }
-            retryAfter = resetOk || retryUsed ? 0 : GetTickCount64() + 1000;
+            retryAfter = resetOk || retryUsed ? 0 : bsi_ds::FeedbackNowMs() + 1000;
             if (resetOk) retryUsed = false;
         }
         if (changed) manager_->UpdateConfig(active);
@@ -208,19 +209,21 @@ void ControllerIo::Run() {
             resetDone_.notify_all();
             lock.unlock();
         }
-        const bool sync = active.enabled && manager_->PollConnection(GetTickCount64());
+        const bool sync = active.enabled && manager_->PollConnection(bsi_ds::FeedbackNowMs());
         lock.lock();
         if (stopping_ || reconfigure_ || resetRequested_ != reset) continue;
-        PublishLocked(sync, GetTickCount64());
+        PublishLocked(sync, bsi_ds::FeedbackNowMs());
         needsReset_ = manager_->CurrentResetTarget().backend != ResetBackend::None;
-        if (retryAfter && !hasPending_ && needsReset_ && GetTickCount64() >= retryAfter) {
+        if (retryAfter && !hasPending_ && needsReset_ && bsi_ds::FeedbackNowMs() >= retryAfter) {
             retryAfter = 0;
             retryUsed = true;
             RequestResetLocked();
             continue;
         }
         if (!hasPending_) {
-            wake_.wait_for(lock, std::chrono::milliseconds(8), [&] {
+            // Submit/reset/config changes signal wake_ immediately. Disconnected
+            // devices do not need a 125 Hz motor-expiration timer.
+            wake_.wait_for(lock, std::chrono::milliseconds(status_.Connected() ? 8 : 80), [&] {
                 return stopping_ || reconfigure_ || resetRequested_ != resetCompleted_ || hasPending_;
             });
             continue;
@@ -237,7 +240,7 @@ void ControllerIo::Run() {
                 continue;
             }
         }
-        const auto now = GetTickCount64();
+        const auto now = bsi_ds::FeedbackNowMs();
         if (!active.enabled || !status_.Connected() || now - pendingSince_ > 250) {
             if (pending_.hasHapticPulse) ++status_.expiredPulses;
             AdvanceLocked(); // request a fresh complete state instead of replaying stale commands
@@ -265,13 +268,13 @@ void ControllerIo::Run() {
         const auto writeAt = std::chrono::steady_clock::now();
         const bool ok = manager_->SendFrame(outgoing, now);
         const auto completedAt = std::chrono::steady_clock::now();
-        const auto completedMs = GetTickCount64();
+        const auto completedMs = bsi_ds::FeedbackNowMs();
         if (observer_) observer_(active.enableWatchdog, manager_->CurrentResetTarget());
         lock.lock();
         writing_ = false;
         needsReset_ = manager_->CurrentResetTarget().backend != ResetBackend::None;
         if (status_.epoch != epoch || stopping_) continue;
-        PublishLocked(false, GetTickCount64());
+        PublishLocked(false, bsi_ds::FeedbackNowMs());
         if (!ok) {
             ++status_.failedWrites;
             if (status_.epoch == epoch) AdvanceLocked();
@@ -290,7 +293,7 @@ void ControllerIo::Run() {
             status_.lastPulseMs = status_.heartbeatMs;
             status_.applied.hasHapticPulse = true;
             status_.applied.haptic = outgoing.haptic;
-            // Source events use GetTickCount64. Never subtract a steady_clock
+            // Source events use the shared monotonic clock. Never subtract a raw
             // timestamp from this coarser clock, or count a replaced/stale pulse.
             const uint64_t source = outgoing.hapticEventMs;
             status_.applied.hapticEventMs = source;

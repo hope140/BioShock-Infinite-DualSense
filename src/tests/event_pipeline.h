@@ -121,6 +121,20 @@ void TestEventPipeline() {
     };
     CHECK(ambientStrength(0) == 0 && ambientStrength(45) > 0 && ambientStrength(45) < ambientStrength(100));
 
+    FeedbackEngine environment(cfg);
+    environment.Tick(state, {ambient}, 1000, true, MakeBtCaps(), frame);
+    CHECK(frame.hasHapticPulse);
+    environment.Tick(state, {{AmbientStop, 1010}}, 1010, false, MakeBtCaps(), frame);
+    CHECK(frame.stopHaptics && !frame.hasHapticPulse);
+    environment.Tick(state, {{AmbientStop, 1011}}, 1011, false, MakeBtCaps(), frame);
+    CHECK(!frame.stopHaptics);
+    environment.Tick(state, {ambient}, 1100, false, MakeBtCaps(), frame);
+    CHECK(frame.hasHapticPulse);
+    environment.Tick(state, {{ShieldBreak, 1130}}, 1130, false, MakeBtCaps(), frame);
+    CHECK(frame.hasHapticPulse && frame.haptic.priority == 100);
+    environment.Tick(state, {{AmbientStop, 1140}}, 1140, false, MakeBtCaps(), frame);
+    CHECK(!frame.stopHaptics);
+
     // A higher priority event inside the 24 ms packet limit survives exactly once.
     FeedbackEngine critical(cfg);
     CHECK(critical.Tick(state, {shot}, 1000, true, caps, frame));

@@ -83,6 +83,7 @@ void FeedbackEngine::ClearCombatState() {
     ambientDedupUntilMs_ = 0;
     activeHapticUntilMs_ = 0;
     activeHapticPriority_ = 0;
+    ambientOwnsPulse_ = false;
     shieldBreakFlashUntilMs_ = 0;
     damageFlashUntilMs_ = 0;
     lastContinuousHapticMs_ = 0;
@@ -267,12 +268,15 @@ bool FeedbackEngine::Tick(const GameStateSnapshot& st,
     // 1. Process discrete real-time game events
     HapticPulseCommand bestHaptic{};
     bool hasBestHaptic = false;
+    bool bestAmbient = false;
+    bool stopAmbient = !cfg_.enableHaptics || !cfg_.translateAmbientRumble || cfg_.ambientHapticsGain <= 0;
     uint64_t bestEventMs = 0;
-    auto consider = [&](const HapticPulseCommand& cand, uint64_t sourceMs = 0) {
+    auto consider = [&](const HapticPulseCommand& cand, uint64_t sourceMs = 0, bool ambient = false) {
         if (cand.hdIntensity <= 0 && cand.largeMotorLeft <= 0 && cand.smallMotorRight <= 0) return;
         if (!hasBestHaptic || cand.priority > bestHaptic.priority ||
             (cand.priority == bestHaptic.priority && cand.hdIntensity > bestHaptic.hdIntensity)) {
             bestHaptic = cand;
+            bestAmbient = ambient;
             bestEventMs = sourceMs;
             hasBestHaptic = true;
         }
@@ -658,12 +662,14 @@ bool FeedbackEngine::Tick(const GameStateSnapshot& st,
                 }
                 break;
             }
+            case GameEventType::AmbientStop:
+                stopAmbient = true;
+                break;
             case GameEventType::MenuNavigate:
             case GameEventType::MenuConfirm:
             case GameEventType::MenuBack:
             case GameEventType::Footstep:
             case GameEventType::Interaction:
-            case GameEventType::AmbientStop:
             case GameEventType::VanillaRumbleAmbient:
             case GameEventType::VigorChargeStart:
             case GameEventType::VigorChargeEnd:
@@ -693,7 +699,7 @@ bool FeedbackEngine::Tick(const GameStateSnapshot& st,
                 c.smallMotorRight = scaleH(static_cast<int>(r * 190.0f * gain));
                 c.durationMs = blastLike ? 190 : 120;
                 c.priority = blastLike ? 56 : 26;
-                consider(c, ev.timestampMs);
+                consider(c, ev.timestampMs, true);
             }
         }
     }
@@ -768,12 +774,27 @@ bool FeedbackEngine::Tick(const GameStateSnapshot& st,
             lastHapticSentMs_ = nowMs;
             activeHapticUntilMs_ = nowMs + static_cast<uint64_t>(bestHaptic.durationMs);
             activeHapticPriority_ = bestHaptic.priority;
+            ambientOwnsPulse_ = bestAmbient;
             anyChange = true;
         } else if (canPreempt && bestHaptic.priority >= 90 &&
                    bestHaptic.priority > activeHapticPriority_ && nowMs >= lastHapticSentMs_ &&
                    nowMs - lastHapticSentMs_ < kMinHapticIntervalMs) {
             deferred_ = {bestHaptic, bestEventMs, lastHapticSentMs_ + 2 * kMinHapticIntervalMs};
         }
+    }
+
+    // A zero XInput update retires only the last translated motor pulse.
+    // Never stop a newer shot, shield or the independent four-channel mix.
+    if (ambientOwnsPulse_ && (stopAmbient || caps.usesDirectAudioHaptics || nowMs >= activeHapticUntilMs_)) {
+        if (stopAmbient && !outFrame.hasHapticPulse && !caps.usesDirectAudioHaptics &&
+            nowMs < activeHapticUntilMs_) {
+            outFrame.stopHaptics = true;
+            audioRoutingActive_ = false;
+            anyChange = true;
+        }
+        ambientOwnsPulse_ = false;
+        activeHapticUntilMs_ = 0;
+        activeHapticPriority_ = 0;
     }
 
     // 3. Adaptive Triggers (R2 Weapon, L2 Vigor)
@@ -868,7 +889,7 @@ bool FeedbackEngine::Tick(const GameStateSnapshot& st,
     const bool wantAudioRouting = dsxRoute && cfg_.enableAudioHapticsSupplement && cfg_.enableHaptics &&
                                   caps.supportsHdHaptics && !caps.usesDirectAudioHaptics;
     if (wantAudioRouting && (!audioRoutingActive_ || forceSync || sentAudioGain_ != cfg_.audioHapticsGain) &&
-        !outFrame.hasHapticPulse) {
+        !outFrame.hasHapticPulse && !outFrame.stopHaptics) {
         audioRoutingActive_ = true;
         sentAudioGain_ = cfg_.audioHapticsGain;
         outFrame.hasAudioRouting = true;

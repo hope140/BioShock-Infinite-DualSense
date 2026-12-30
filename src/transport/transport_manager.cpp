@@ -5,6 +5,7 @@
 #include <tlhelp32.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <string>
 
@@ -179,6 +180,7 @@ void TransportManager::UpdateConfig(const ModConfig& cfg) {
         cfg_.dsxUdpPortOverride != cfg.dsxUdpPortOverride;
     cfg_ = cfg;
     if (transportChanged) {
+        ++generation_;
         RetireOwner();
         active_ = nullptr;
         if (!usingTestOverrides_) {
@@ -298,14 +300,16 @@ void TransportManager::BindDsx(BackendCapabilities& probe,
     if (!selected.ambiguous && !selected.hidPath.empty()) probe.binding = selected;
 }
 
-IControllerBackend* TransportManager::SelectActiveBackend(uint64_t nowMs) {
+IControllerBackend* TransportManager::SelectActiveBackend(uint64_t nowMs, const Discovery* survey) {
     const auto prev = caps_;
     auto* last = active_;
     const bool direct = cfg_.transportMode == TransportMode::DirectHid;
     const bool automatic = cfg_.transportMode == TransportMode::Auto;
-    const bool retryDsx = !direct && (last != hidBackend_.get() || usingDsxVirtualHid_ ||
+    const bool retryDsx = !direct && (!survey || survey->checkDsx) &&
+                                      (last != hidBackend_.get() || usingDsxVirtualHid_ ||
                                        !last || nowMs - lastDsxCheckMs_ >= kDsxReclaimCheckMs);
-    const auto devices = usingTestOverrides_ ? simulatedDevices_ : EnumerateDualSenseDevices();
+    const auto initial = (survey || usingTestOverrides_) ? std::vector<DeviceBinding>{} : EnumerateDualSenseDevices();
+    const auto& devices = survey ? survey->devices : usingTestOverrides_ ? simulatedDevices_ : initial;
     active_ = nullptr;
     usingDsxVirtualHid_ = false;
     caps_ = {};
@@ -399,12 +403,50 @@ bool TransportManager::PollConnection(uint64_t nowMs) {
     const uint64_t interval = IsDualSenseActive() ? connectedInterval : kDisconnectedProbeIntervalMs;
     if (lastProbeMs_ && nowMs - lastProbeMs_ < interval) return NeedsSync();
 
+    // Slow HID enumeration and discovery of a previously absent DSX server
+    // must not delay a live pad's writes or motor stop. No live handle crosses
+    // threads. The owner still validates a candidate before switching to it.
+    Discovery ready;
+    const bool background = !usingTestOverrides_ && IsDualSenseActive();
+    if (background) {
+        try {
+            if (!discovery_.valid()) {
+                const bool reclaim = active_ == hidBackend_.get() && !usingDsxVirtualHid_ &&
+                                     cfg_.transportMode == TransportMode::Auto;
+                discovery_ = std::async(std::launch::async, [reclaim, cfg = cfg_, serial = generation_] {
+                    Discovery result{EnumerateDualSenseDevices(), true, serial};
+                    if (reclaim) {
+                        BackendCapabilities status{};
+                        DsxPipeBackend pipe(cfg.dsxControllerIndex);
+                        pipe.ProbeStatus(status);
+                        if (!status.serverReachable) {
+                            DsxUdpBackend udp(cfg.dsxControllerIndex, cfg.dsxUdpPortOverride);
+                            udp.ProbeStatus(status);
+                        }
+                        result.checkDsx = status.serverReachable;
+                    }
+                    return result;
+                });
+                return NeedsSync();
+            }
+            if (discovery_.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
+                return NeedsSync();
+            ready = discovery_.get();
+            if (ready.generation != generation_) return NeedsSync();
+        } catch (...) {
+            lastProbeMs_ = nowMs;
+            log::Error("Background discovery failed. Keeping the active route until the next probe.");
+            return NeedsSync();
+        }
+    } else {
+        ++generation_; // A reconnect invalidates an outstanding scan.
+    }
     lastProbeMs_ = nowMs;
     RetryRetired(false);
     auto* previous = active_;
     const auto original = caps_;
     const auto previousTarget = SelectedTarget();
-    SelectActiveBackend(nowMs);
+    SelectActiveBackend(nowMs, background ? &ready : nullptr);
     if (IsDualSenseActive() && active_ &&
         (!original.controllerConnected || !original.compatibleDevice || previous != active_ ||
          original.connection != caps_.connection || original.backendName != caps_.backendName ||

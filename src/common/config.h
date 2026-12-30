@@ -71,6 +71,8 @@ struct ModConfig {
     bool enableInteractions = true;
     int interactionGain = 60;
     int ambientHapticsGain = 46;
+    bool enableSceneHaptics = false;
+    int sceneHapticsGain = 50;
     bool enableRainHaptics = true;
     int rainHapticsGain = 50;
     bool enableAudioHapticsSupplement = false;

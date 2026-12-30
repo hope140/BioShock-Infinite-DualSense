@@ -1,4 +1,5 @@
 #include "transport/game_audio_capture.h"
+#include "common/feedback_clock.h"
 #include "common/logger.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -391,7 +392,7 @@ void GameAudioCapture::Publish(const GameAudioLevels& levels) {
 GameAudioLevels GameAudioCapture::Read() const {
     if (!Available()) return {};
     std::unique_lock lock(levelsLock_, std::try_to_lock);
-    if (!lock || !levels_.updatedMs || GetTickCount64() - levels_.updatedMs > kFreshMs) return {};
+    if (!lock || !levels_.updatedMs || bsi_ds::FeedbackNowMs() - levels_.updatedMs > kFreshMs) return {};
     return levels_;
 }
 
@@ -441,7 +442,7 @@ void GameAudioCapture::Run() {
                     if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) analyzer.Reset();
                     const auto* pcm = (flags & AUDCLNT_BUFFERFLAGS_SILENT) ? nullptr
                                       : reinterpret_cast<const int16_t*>(data);
-                    const auto levels = analyzer.Process(pcm, frames, stream.channels, GetTickCount64());
+                    const auto levels = analyzer.Process(pcm, frames, stream.channels, bsi_ds::FeedbackNowMs());
                     hr = stream.frames->ReleaseBuffer(frames);
                     if (FAILED(hr)) break;
                     Publish(levels);

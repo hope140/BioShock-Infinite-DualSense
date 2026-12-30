@@ -1,4 +1,5 @@
 #include "transport/dualsense_input_bridge.h"
+#include "common/feedback_clock.h"
 
 #include "common/logger.h"
 
@@ -284,7 +285,7 @@ bool DualSenseInputBridge::IsConnected() const {
 
 bool DualSenseInputBridge::GetState(BridgedXInputState& outState) const {
     std::lock_guard<std::mutex> lk(stateMtx_);
-    return cache_.Read(outState, GetTickCount64());
+    return cache_.Read(outState, bsi_ds::FeedbackNowMs());
 }
 
 void DualSenseInputBridge::ReaderLoop() {
@@ -319,11 +320,11 @@ void DualSenseInputBridge::ReaderLoop() {
                   isBtDevice ? 1 : 0, selected.virtualHid ? 1 : 0);
         InvalidateState();
         bool gotAnyReport = false;
-        uint64_t lastValidMs = GetTickCount64();
+        uint64_t lastValidMs = bsi_ds::FeedbackNowMs();
 
         while (running_.load(std::memory_order_relaxed)) {
             if (WaitForSingleObject(bindingEvent_, 0) == WAIT_OBJECT_0 ||
-                GetTickCount64() - lastValidMs >= (gotAnyReport ? 6000u : 4000u)) break;
+                bsi_ds::FeedbackNowMs() - lastValidMs >= (gotAnyReport ? 6000u : 4000u)) break;
             ResetEvent(ioEvent);
             OVERLAPPED ov{};
             ov.hEvent = ioEvent;
@@ -359,7 +360,7 @@ void DualSenseInputBridge::ReaderLoop() {
                                               isBtDevice,
                                               touchpadSplitClick_.load(std::memory_order_relaxed))) {
                     gotAnyReport = true;
-                    lastValidMs = GetTickCount64();
+                    lastValidMs = bsi_ds::FeedbackNowMs();
                     std::lock_guard<std::mutex> lk(stateMtx_);
                     if (epoch != bindingEpoch_ || !running_.load(std::memory_order_relaxed)) break;
                     reportsRead_.fetch_add(1, std::memory_order_relaxed);

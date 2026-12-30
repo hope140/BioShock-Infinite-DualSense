@@ -39,7 +39,8 @@ public:
         if (mode_ == immersion::Mode::Silent) return true; // retain ownership while paused
         // UI previews can arrive while the sandbox still has rail/charge
         // controls enabled. Those continuous sources belong to gameplay only.
-        static constexpr GameStateSnapshot inactive{};
+        GameStateSnapshot inactive{};
+        if (mode_ == immersion::Mode::Scripted) inactive.scene = state.scene;
         const auto& audioState = mode_ == immersion::Mode::Gameplay ? state : inactive;
         return output.SubmitEventsAndState(audioState, audioEvents_, cfg, nowMs,
                                            levels_.left, levels_.right, levels_.rain);

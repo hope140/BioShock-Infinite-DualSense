@@ -1,5 +1,6 @@
 // Offline durability driver. No production backend, joystick, audio endpoint or network is opened.
 #include "common/feedback_pipeline.h"
+#include "common/feedback_clock.h"
 #include "common/feedback_engine.h"
 #include "common/logger.h"
 #include "common/weapon_catalog.h"
@@ -61,7 +62,7 @@ struct MockPad final : IControllerBackend {
     const char* Name() const override { return "Mock-soak"; }
     bool ProbeStatus(BackendCapabilities& caps) override {
         caps = {};
-        if (GetTickCount64() < offlineUntil) return false;
+        if (bsi_ds::FeedbackNowMs() < offlineUntil) return false;
         caps.controllerConnected = caps.serverReachable = true;
         caps.backendName = Name();
         caps.connection = ConnectionKind::Usb;
@@ -77,7 +78,7 @@ struct MockPad final : IControllerBackend {
     bool ApplyFrame(const ControllerOutputFrame& f, BackendCapabilities& caps) override {
         if (metrics.failNext.exchange(false)) {
             ++metrics.failures;
-            offlineUntil = GetTickCount64() + 240;
+            offlineUntil = bsi_ds::FeedbackNowMs() + 240;
             awaitingSync = true;
             return false;
         }
@@ -145,7 +146,7 @@ void WallClock(unsigned seconds) {
                     frame.lightbar.r = static_cast<uint8_t>(posted & 255);
                     frame.hasHapticPulse = i == 0;
                     frame.haptic.durationMs = 20;
-                    frame.hapticEventMs = GetTickCount64();
+                    frame.hapticEventMs = bsi_ds::FeedbackNowMs();
                     if (io.Submit(frame, epoch)) ++posted;
                 }
             }

@@ -129,6 +129,8 @@ git log -1 --oneline
 .\scripts\Test_Package.ps1
 ```
 
+本地场景试玩包使用 `scripts/package.ps1 -SkipBuild -ScenePreview` 和 `scripts/Test_Package.ps1 -ScenePreview`。它在同版普通包之外独立输出，只将安装模板的 `enable_scene_haptics` 从 0 改为 1。两种包均可用 `-NoGui` 进行命令行校验并运行离线套件。此模式跳过界面冒烟测试，完整验证仍使用默认参数。
+
 1. [打包脚本](../scripts/package.ps1) 默认进行全量构建。刚完成完整构建时可用 `-SkipBuild`。脚本检查五个二进制的版本和构建时间，按[文件清单](../scripts/release_files.ps1)打包。若模板与审核过的默认配置不一致则停止。确实需要更新模板时，复核所有默认值和隐私字段，再更新打包脚本内按 UTF-8、LF 计算的模板摘要。
 2. 产物为 `dist/BioShock-Infinite-DualSense-V<版本>-win32.zip` 和同名 `.zip.sha256`。包内 `README.md` 来自 [PLAYER.md](../PLAYER.md)，`SHA256SUMS.txt` 列出其余全部文件。校验可发现内容变化，不能证明发布者身份。保留文件来源和可信的外部摘要。
 3. [验证脚本](../scripts/Test_Package.ps1) 核对 ZIP 摘要、单根目录、精确文件列表、路径安全与本地构建一致性。在含中文、空格、方括号和单引号的临时目录解压，逐项对比配置参考与安装模板的默认值，检查安装脚本能否识别所有组件，再运行包内默认离线套件。控制中心以 `--smoke-test` 隐藏运行，加载模板并绘制五个页面，跳过游戏目录发现、日志监控和控制器初始化。加上 `--compact` 后，还会在窄窗内向设置卡片注入模拟滚轮事件，核对整页滚动和底部保存栏的位置。最后修改临时副本的 INI，确认校验拒绝它。

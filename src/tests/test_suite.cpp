@@ -38,6 +38,8 @@
 #include "game/game_hooks.h"
 #include "game/feedback_state.h"
 #include "game/immersion.h"
+#include "game/scene.h"
+#include "game/interaction_points.h"
 #include "game/exploration.h"
 #include "game/interactions.h"
 #include "transport/game_audio_capture.h"
@@ -52,6 +54,7 @@
 #include "gui/diagnostics.h"
 #include "bsi_version.h"
 #include "common/config.h"
+#include "common/feedback_clock.h"
 #include "common/feedback_engine.h"
 #include "common/game_state.h"
 #include "common/logger.h"
@@ -106,6 +109,7 @@ using namespace bsi_ds;
 #include "tests/interactions.h"
 #include "tests/game_audio_capture.h"
 #include "tests/immersive_audio.h"
+#include "tests/scene.h"
 #include "tests/transport_stability.h"
 
 GameStateSnapshot MakeBaseGameplayState(uint64_t ts = 1000) {
@@ -397,7 +401,14 @@ void TestConfig() {
     edited.interactionGain = 43;
     edited.rainHapticsGain = 21;
     edited.ambientHapticsGain = 0;
+    CHECK(!edited.enableSceneHaptics && edited.sceneHapticsGain == 50);
+    edited.enableSceneHaptics = true;
+    edited.sceneHapticsGain = 77;
     ModConfig range{};
+    ParseConfigText("scene_haptics_gain=111\n", range);
+    CHECK(range.sceneHapticsGain == 100);
+    ParseConfigText("scene_haptics_gain=-1\n", range);
+    CHECK(range.sceneHapticsGain == 0);
     ParseConfigText("footstep_gain=-2\nrain_haptics_gain=250\nambient_haptics_gain=-1\nmenu_haptics_gain=340\n", range);
     CHECK(range.footstepGain == 0 && range.menuHapticsGain == 100 && range.rainHapticsGain == 100 && range.ambientHapticsGain == 0);
     CHECK(!range.enableAudioHapticsSupplement);
@@ -1840,6 +1851,9 @@ int main(int argc, char** argv) {
     TestInteractions();
     TestGameAudioCapture();
     TestImmersiveAudio();
+    TestSceneSignals();
+    TestSceneRegressions();
+    TestSampleReadCost();
     TestTransportStability();
     TestHidIdentity();
     TestRouting();

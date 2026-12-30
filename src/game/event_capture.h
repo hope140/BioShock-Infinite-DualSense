@@ -103,8 +103,8 @@ struct SampleGate {
     bool busy = false;
     uint64_t last = 0;
 
-    bool Begin(uint64_t now) {
-        if (busy || (last && now - last < 10)) return false;
+    bool Begin(uint64_t now, bool tracking = true) {
+        if (busy || (last && now - last < (tracking ? 10u : 100u))) return false;
         busy = true;
         last = now;
         return true;
@@ -270,9 +270,45 @@ struct Retry {
     }
 };
 
+constexpr int PreloadLevel(uint8_t state, int level) {
+    return level > 0 ? level : state == 5 ? 1 : 0;
+}
+
+constexpr bool SecondaryCast(uint8_t mode, bool armed) {
+    return mode == 1 || armed;
+}
+
+// One arming edge per preload. Sampling may still see the old charge for a
+// view after ConsumeAmmo. A later successful preload is authoritative.
+struct TrapState {
+    bool armed = false, spent = false;
+    bool Ready() {
+        if (armed) return false;
+        spent = false;
+        armed = true;
+        return true;
+    }
+    bool Sample(bool ready) {
+        if (!ready) { *this = {}; return false; }
+        return !spent && Ready();
+    }
+    bool Consume(uint8_t mode) {
+        const bool secondary = SecondaryCast(mode, armed);
+        spent |= armed;
+        armed = false;
+        return secondary;
+    }
+};
+
 struct MeleeSwing {
     const void* weapon = nullptr;
-    bool missed = false;
+    bool missed = false, confirmed = false;
+    bool Hit(const void* source, uint8_t model) {
+        // Engine.EWeaponAttackModel: Trace, Radial, Direct, Melee.
+        if (!weapon || source != weapon || model != 3 || missed) return false;
+        confirmed = true;
+        return true;
+    }
     bool Miss(const void* source) {
         if (!weapon || weapon != source || missed) return false;
         missed = true;
@@ -280,7 +316,8 @@ struct MeleeSwing {
     }
     GameEventType Result(bool pairEnabled) const {
         if (!weapon || !pairEnabled) return GameEventType::None;
-        return missed ? GameEventType::MeleeMiss : GameEventType::MeleeHit;
+        if (missed) return GameEventType::MeleeMiss;
+        return confirmed ? GameEventType::MeleeHit : GameEventType::MeleeSwing;
     }
 };
 

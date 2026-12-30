@@ -65,6 +65,12 @@ void TestEventCapture() {
         samples.Finish();
     }
     CHECK(published == 100); // 20k viewpoint calls over 1s at a 1ms timer resolution.
+    CHECK(!samples.Begin(3050, false));
+    CHECK(samples.Begin(3050, true)); // input resumed before the next idle poll
+    samples.Finish();
+    CHECK(!samples.Begin(3149, false));
+    CHECK(samples.Begin(3150, false));
+    samples.Finish();
     capture::ClassKey properties{};
     CHECK(properties.Changed(&cls));
     CHECK(!properties.Changed(nullptr) && !properties.Changed(&cls));
@@ -142,8 +148,14 @@ void TestEventCapture() {
     CHECK(!shield.Update(snap, 0, -1, 0, fraction) && !snap.shieldRecharging);
     CHECK(!shield.Update(snap, 0, 15, 50, fraction)); // no previous valid sample
 
+    CHECK(capture::PreloadLevel(0, 0) == 0 && capture::PreloadLevel(4, -1) == 0);
+    CHECK(capture::PreloadLevel(5, 0) == 1 && capture::PreloadLevel(0, 2) == 2);
+    CHECK(!capture::SecondaryCast(0, false) && !capture::SecondaryCast(255, false));
+    CHECK(capture::SecondaryCast(0, true) && capture::SecondaryCast(1, false));
     capture::MeleeSwing swing{&gun};
     CHECK(swing.Result(false) == GameEventType::None);
+    CHECK(swing.Result(true) == GameEventType::MeleeSwing);
+    swing.confirmed = true;
     CHECK(swing.Result(true) == GameEventType::MeleeHit);
     CHECK(!swing.Miss(&alternate));
     CHECK(swing.Miss(&gun) && !swing.Miss(&gun));

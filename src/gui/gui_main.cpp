@@ -6,6 +6,7 @@
 #endif
 
 #include "common/config.h"
+#include "common/feedback_clock.h"
 #include "common/footsteps.h"
 #include "common/logger.h"
 #include "common/weapon_catalog.h"
@@ -455,7 +456,7 @@ struct AppState {
     void SetToast(const std::string& msg, bool isErr, uint64_t durationMs = 4500) {
         toastText = msg;
         toastIsError = isErr;
-        toastUntilMs = GetTickCount64() + durationMs;
+        toastUntilMs = bsi_ds::FeedbackNowMs() + durationMs;
     }
 
     void SyncPathBuffers() {
@@ -580,7 +581,7 @@ struct AppState {
         try {
             task = std::async(std::launch::async, std::forward<Fn>(fn));
         } catch (const std::exception&) {
-            if (kind == TaskKind::Launch || kind == TaskKind::HardwareTest) controller.FinishLaunch(false, GetTickCount64());
+            if (kind == TaskKind::Launch || kind == TaskKind::HardwareTest) controller.FinishLaunch(false, bsi_ds::FeedbackNowMs());
             SetToast("无法启动后台任务。", true);
         }
     }
@@ -594,8 +595,8 @@ struct AppState {
         }
         hasActionResult = true;
         SetToast(lastAction.summary, !lastAction.ok, 5500);
-        if (taskKind == TaskKind::Launch) controller.FinishLaunch(lastAction.ok, GetTickCount64());
-        if (taskKind == TaskKind::HardwareTest) controller.FinishLaunch(false, GetTickCount64());
+        if (taskKind == TaskKind::Launch) controller.FinishLaunch(lastAction.ok, bsi_ds::FeedbackNowMs());
+        if (taskKind == TaskKind::HardwareTest) controller.FinishLaunch(false, bsi_ds::FeedbackNowMs());
         if (taskKind == TaskKind::Tests || taskKind == TaskKind::HardwareTest) {
             testMode = taskKind == TaskKind::HardwareTest ? "实机通信测试" : "离线测试";
             testSuiteOutput = lastAction.detailLog;
@@ -1155,7 +1156,7 @@ void DrawEnvironmentSettings(AppState& app, bool paired, bool& changed) {
         ImGui::TableSetColumnIndex(0);
         BeginPanel("Interactions");
         DrawSectionTitle("操作与移动");
-        control("菜单轻触", "方向键、确认和返回有短触。左摇杆上下切换列表项时才轻触。",
+        control("菜单轻触", "换行时轻触。改值、确认和返回需匹配游戏提示，按住不连震。",
                 cfg.enableMenuHaptics, cfg.menuHapticsGain);
         ImGui::Separator();
         control("行走脚步", "优先跟随角色脚步，走轻跑重。没有落脚事件时按移动估算。",
@@ -1171,7 +1172,11 @@ void DrawEnvironmentSettings(AppState& app, bool paired, bool& changed) {
         control("原生震动转触觉", "四声道下平滑跟随原版左右震动，减少持续震动的敲击感。",
                 cfg.translateAmbientRumble, cfg.ambientHapticsGain);
         ImGui::Separator();
-        control("雨滴触感", "灯塔开场按关卡和剧情估算雨感，无需开启声音分析。",
+        control("场景事件（试验）", "风雨、天轨、机械、撞击和战斗结果。开启后重启游戏，需四声道。",
+                cfg.enableSceneHaptics, cfg.sceneHapticsGain);
+        ImGui::Separator();
+        control("雨滴触感", cfg.enableSceneHaptics ? "跟随玩家或镜头雨效。声音分析可选，部分场景可能没有信号。" :
+                "灯塔开场按关卡和剧情估算雨感，无需开启声音分析。",
                 cfg.enableRainHaptics, cfg.rainHapticsGain);
         ImGui::Separator();
         control("游戏声音转触觉", "分析游戏混音中的冲击和雨声，可能误判对白或音乐。",
@@ -2308,7 +2313,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nShowCm
 
         if (!smokeTest && IsIconic(hwnd)) {
             app.controller.SuspendOutput();
-            const uint64_t nowMs = GetTickCount64();
+            const uint64_t nowMs = bsi_ds::FeedbackNowMs();
             if (nowMs - app.lastStatusPollMs >= 1000) {
                 app.lastStatusPollMs = nowMs;
                 app.RefreshEnvironment();
@@ -2326,7 +2331,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR lpCmdLine, int nShowCm
             CreateRenderTarget();
         }
 
-        const uint64_t nowMs = GetTickCount64();
+        const uint64_t nowMs = bsi_ds::FeedbackNowMs();
         if (!smokeTest && nowMs - app.lastStatusPollMs >= 1000) {
             app.lastStatusPollMs = nowMs;
             app.RefreshEnvironment();

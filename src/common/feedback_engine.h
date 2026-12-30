@@ -19,6 +19,7 @@ public:
     void OutputChanged() {
         initialized_ = false;
         audioRoutingActive_ = false;
+        ambientOwnsPulse_ = false;
         deferred_ = {};
     }
 
@@ -73,6 +74,7 @@ private:
     uint64_t lastHapticSentMs_ = 0;
     uint64_t activeHapticUntilMs_ = 0;
     int activeHapticPriority_ = 0;
+    bool ambientOwnsPulse_ = false;
 
     uint64_t shieldBreakFlashUntilMs_ = 0;
     uint64_t damageFlashUntilMs_ = 0;

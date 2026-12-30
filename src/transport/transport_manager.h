@@ -6,6 +6,7 @@
 #include "transport/dsx_udp_backend.h"
 #include "transport/dualsense_hid_backend.h"
 
+#include <future>
 #include <memory>
 #include <vector>
 
@@ -54,7 +55,14 @@ private:
     };
     void RetireOwner();
     void RetryRetired(bool closing);
-    IControllerBackend* SelectActiveBackend(uint64_t nowMs);
+    struct Discovery {
+        std::vector<DeviceBinding> devices;
+        bool checkDsx = true;
+        uint64_t generation = 0;
+    };
+    std::future<Discovery> discovery_;
+    uint64_t generation_ = 0;
+    IControllerBackend* SelectActiveBackend(uint64_t nowMs, const Discovery* survey = nullptr);
     bool ProbeHid(const DeviceBinding& binding, BackendCapabilities& out);
     void BindDsx(BackendCapabilities& probe, const std::vector<DeviceBinding>& devices, uint64_t nowMs);
     void LogTransition(const BackendCapabilities& prev, const BackendCapabilities& cur);

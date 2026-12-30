@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include "common/feedback_clock.h"
 
 namespace bsi_ds::reflect {
 
@@ -24,6 +25,41 @@ bool ArchetypeName(const void* obj, char* out, size_t outSize);
 bool ClassNameOf(const void* obj, char* out, size_t outSize);
 
 // Resolve once per class. Alternatives are checked in priority order in one walk.
+struct PropertyRequest {
+    std::initializer_list<const char*> names;
+    const char* type;
+    uint32_t* offset;
+    uint32_t* bit = nullptr;
+};
+// Bit 0 / bit 1 report which offsets were resolved. Invalid outputs stay untouched.
+unsigned FindPair(const void* obj, PropertyRequest first, PropertyRequest second);
+
+// All cursors in one view share a deadline. Only the sampling thread touches
+// metadata. Never retain the requesting actor, output pointers or name lists.
+struct LookupBudget {
+    uint64_t until = FeedbackNowUs() + 240;
+    unsigned remaining = 64;
+    bool Available() const { return remaining && FeedbackNowUs() < until; }
+};
+
+class PropertyScan {
+    const void *type_ = nullptr, *owner_ = nullptr, *field_ = nullptr, *first_ = nullptr;
+    const void* chain_[12]{};
+    const void* fieldTypes_[16]{};
+    unsigned depth_ = 0, walked_ = 0, requested_ = 0, resolved_ = 0, preferred_ = 0;
+    unsigned priority_[8]{};
+    uint32_t offsets_[8]{}, bits_[8]{};
+    int child_ = -1, next_ = -1, super_ = -1;
+    unsigned failures_ = 0;
+    uint64_t retry_ = 0;
+    bool complete_ = false;
+    void Restart();
+    void Fail(uint64_t now);
+public:
+    // Stable request order per class. A null offset disables an optional slot.
+    unsigned Advance(const void* obj, const void* type, uint64_t now, LookupBudget& budget,
+                     std::initializer_list<PropertyRequest> fields);
+};
 bool FindBoolPropertyBit(const void* obj, const char* propName, uint32_t* outByteOff, uint32_t* outMask);
 bool FindPropertyOffset(const void* obj, const char* propName, const char* expectClass, uint32_t* outByteOff);
 bool FindAnyPropertyOffset(const void* obj, std::initializer_list<const char*> names,

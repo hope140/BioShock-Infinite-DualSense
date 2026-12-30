@@ -457,6 +457,39 @@ class ImmersiveSynth {
     Grip left_{0xA4235F91u, 0xB21531CDu, 0.003f};
     Grip right_{0x574C89B1u, 0x2F81AB93u, 0.015f};
     Level rain_;
+    struct SceneGrip {
+        Level air, contact, machine, cue;
+        struct Accent {
+            Level gain;
+            float phase = 0, hz = 100;
+            void Set(float level, float frequency) {
+                gain.Set(level);
+                if (std::isfinite(frequency) && frequency > 0) hz = std::clamp(frequency, 30.f, 260.f);
+            }
+        } extra[2];
+        float enginePhase = 0, engineHz = 47, cuePhase = 0, cueHz = 100;
+        float drift = 0, carrier = 0, impulse = 0, hz = 0;
+        bool Active() const {
+            return air.Active() || contact.Active() || machine.Active() || cue.Active() ||
+                   extra[0].gain.Active() || extra[1].gain.Active();
+        }
+        float Next(float dt, float base) {
+            if (!Active()) return 0;
+            float sample = 0;
+            const float wind = air.Next(dt), impact = contact.Next(dt);
+            if (wind > 0) {
+                const float gust = Wave(drift, 1.2f + .01f * base, dt);
+                sample = .11f * wind * (.8f + .2f*gust) * Wave(carrier, base + 7.f*gust, dt);
+            }
+            if (impact > 0) sample += .34f * impact * Wave(impulse, hz, dt);
+            const float motor = machine.Next(dt), accent = cue.Next(dt);
+            if (motor > 0) sample += .20f * motor * Wave(enginePhase, engineHz, dt);
+            if (accent > 0) sample += .46f * accent * Wave(cuePhase, cueHz, dt);
+            for (auto& a : extra) if (a.gain.Active())
+                sample += .46f * a.gain.Next(dt) * Wave(a.phase, a.hz, dt);
+            return sample;
+        }
+    } worldL_, worldR_;
     Cue menu_, action_;
     FootstepCue foot_;
 
@@ -466,6 +499,29 @@ class ImmersiveSynth {
     bool busy_ = false;
 
 public:
+    void SetScene(const SceneTexture& scene) {
+        worldL_.air.Set(scene.windLeft);
+        worldR_.air.Set(scene.windRight);
+        worldL_.contact.Set(scene.impactLeft);
+        worldR_.contact.Set(scene.impactRight);
+        worldL_.machine.Set(scene.machine);
+        worldR_.machine.Set(scene.machine);
+        worldL_.cue.Set(scene.cueLeft);
+        worldR_.cue.Set(scene.cueRight);
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto& more = scene.additional[i];
+            worldL_.extra[i].Set(more.left, more.hz);
+            worldR_.extra[i].Set(more.right, more.hz);
+        }
+        if (std::isfinite(scene.machineHz) && scene.machineHz > 0)
+            worldL_.engineHz = worldR_.engineHz = std::clamp(scene.machineHz, 30.f, 100.f);
+        if (std::isfinite(scene.cueHz) && scene.cueHz > 0)
+            worldL_.cueHz = worldR_.cueHz = std::clamp(scene.cueHz, 30.f, 260.f);
+        if (std::isfinite(scene.impactHz) && scene.impactHz > 0)
+            worldL_.hz = worldR_.hz = std::clamp(scene.impactHz, 30.f, 260.f);
+        busy_ = busy_ || worldL_.Active() || worldR_.Active();
+    }
+
     void SetAmbient(float left, float right) {
         left_.motor.Set(left);
         right_.motor.Set(right);
@@ -549,46 +605,10 @@ public:
     void MixWithBusSidechain(float dt, float& l, float& r,
                              float combatEnvL, float combatEnvR,
                              float contEnvL, float contEnvR) {
-        if (!busy_) return;
-        const float rain = rain_.Next(dt);
-        const float ambL = left_.Next(dt, 49, 44, rain);
-        const float ambR = right_.Next(dt, 72, 51, rain);
-
-        float locoL = 0.0f, locoR = 0.0f;
-        foot_.Mix(dt, locoL, locoR);
-        action_.Mix(dt, locoL, locoR);
-
-        // Compute per-hand target gains from smoothed combat/continuous envelopes
-        const float cL = std::clamp(combatEnvL * 2.2f, 0.0f, 1.0f);
-        const float cR = std::clamp(combatEnvR * 2.2f, 0.0f, 1.0f);
-        const float kL = std::clamp(contEnvL * 2.5f, 0.0f, 1.0f);
-        const float kR = std::clamp(contEnvR * 2.5f, 0.0f, 1.0f);
-
-        // Right-hand shot keeps left-hand locomotion strong (~0.75-1.0), ducks same hand gently (~0.30)
-        const float targetLocoL = 1.0f - 0.70f * cL;
-        const float targetLocoR = 1.0f - 0.70f * cR;
-        const float targetAmbL = (1.0f - 0.86f * cL) * (1.0f - 0.55f * kL);
-        const float targetAmbR = (1.0f - 0.86f * cR) * (1.0f - 0.55f * kR);
-
-        // Fast 2 ms duck-down (release parameter when target < value), smooth 45 ms recovery (attack parameter when target > value)
-        Follow(locoGainL_, targetLocoL, dt, 0.045f, 0.002f);
-        Follow(locoGainR_, targetLocoR, dt, 0.045f, 0.002f);
-        Follow(ambGainL_, targetAmbL, dt, 0.055f, 0.002f);
-        Follow(ambGainR_, targetAmbR, dt, 0.055f, 0.002f);
-
-        l += ambL * ambGainL_ + locoL * locoGainL_;
-        r += ambR * ambGainR_ + locoR * locoGainR_;
-
-        // Menu cues run on exclusive UI bus (no combat ducking, zero DC)
-        menu_.Mix(dt, l, r);
-
-        busy_ = left_.motor.Active() || right_.motor.Active() ||
-                left_.bass.Active() || right_.bass.Active() ||
-                rain_.Active() || menu_.Active() || foot_.Active() || action_.Active();
-        if (!busy_) {
-            locoGainL_ = locoGainR_ = 1.0f;
-            ambGainL_ = ambGainR_ = 1.0f;
-        }
+        float menuL = 0, menuR = 0;
+        MixSplit(dt, l, r, menuL, menuR, combatEnvL, combatEnvR, contEnvL, contEnvR);
+        l += menuL;
+        r += menuR;
     }
 
     // Separate menu mixing helper so main synth can run DC blocker strictly on tactile buses
@@ -597,8 +617,10 @@ public:
                   float combatEnvL, float combatEnvR, float contEnvL, float contEnvR) {
         if (!busy_) return;
         const float rain = rain_.Next(dt);
-        const float ambL = left_.Next(dt, 49, 44, rain);
-        const float ambR = right_.Next(dt, 72, 51, rain);
+        // Identified world effects have their own envelopes. Battle attenuates
+        // each hand below without cutting unrelated sources for 260 ms.
+        const float ambL = left_.Next(dt, 49, 44, rain) + worldL_.Next(dt, 55.f);
+        const float ambR = right_.Next(dt, 72, 51, rain) + worldR_.Next(dt, 64.f);
 
         float locoL = 0.0f, locoR = 0.0f;
         foot_.Mix(dt, locoL, locoR);
@@ -624,7 +646,7 @@ public:
 
         menu_.Mix(dt, menuL, menuR);
 
-        busy_ = left_.motor.Active() || right_.motor.Active() ||
+        busy_ = worldL_.Active() || worldR_.Active() || left_.motor.Active() || right_.motor.Active() ||
                 left_.bass.Active() || right_.bass.Active() ||
                 rain_.Active() || menu_.Active() || foot_.Active() || action_.Active();
         if (!busy_) {

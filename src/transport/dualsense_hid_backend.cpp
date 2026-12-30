@@ -1,4 +1,5 @@
 #include "transport/dualsense_hid_backend.h"
+#include "common/feedback_clock.h"
 
 #include <windows.h>
 #include <hidsdi.h>
@@ -352,7 +353,7 @@ bool DualSenseHidBackend::SendCurrentState(bool includeRumbleFlags) {
 }
 
 void DualSenseHidBackend::TickTimers(uint64_t /*nowMs*/) {
-    if (motorStopAtMs_ != 0 && GetTickCount64() >= motorStopAtMs_) {
+    if (motorStopAtMs_ != 0 && bsi_ds::FeedbackNowMs() >= motorStopAtMs_) {
         curLeftMotor_ = 0;
         curRightMotor_ = 0;
         motorStopAtMs_ = 0;
@@ -424,7 +425,7 @@ void DualSenseHidBackend::DescribeDevice(BackendCapabilities& outCaps) const {
 }
 
 bool DualSenseHidBackend::ApplyFrame(const ControllerOutputFrame& frame, BackendCapabilities& outCaps) {
-    const uint64_t now = GetTickCount64();
+    const uint64_t now = bsi_ds::FeedbackNowMs();
     bool includeRumble = false;
     if (frame.resetToUserProfile) {
         curLeft_ = TriggerCommand::MakeOff();

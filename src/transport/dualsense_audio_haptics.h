@@ -197,6 +197,70 @@ private:
     uint32_t lastWeaponGeneration_ = 0;
 };
 
+namespace audio {
+// Exchange a bounded set of events and the latest continuous state. The audio
+// thread owns the synth. Never hold the producer lock while rendering samples.
+class RenderCommands {
+    GameEventQueue events_;
+    GameStateSnapshot state_{};
+    uint64_t timeMs_ = 0;
+    float scale_ = 0, left_ = 0, right_ = 0, rain_ = 0;
+    std::array<float, static_cast<size_t>(GameEventType::VigorTrapArmed) + 1> gains_{};
+    int speakerGain_ = 0;
+    bool speaker_ = false, update_ = false, reset_ = false, fade_ = false;
+
+public:
+    void Silence(bool fade) {
+        events_.Clear();
+        update_ = false;
+        // A later mode change must not soften a pending device reset.
+        fade_ = fade && (!reset_ || fade_);
+        reset_ = true;
+    }
+
+    void Submit(const GameStateSnapshot& state, const std::vector<GameEvent>& events,
+                const ModConfig& cfg, uint64_t now, float left, float right, float rain) {
+        update_ = true;
+        state_ = state;
+        timeMs_ = now;
+        scale_ = cfg.masterIntensity * cfg.hapticsIntensity;
+        speaker_ = cfg.enableControllerSpeaker;
+        speakerGain_ = cfg.controllerSpeakerGain;
+        left_ = left;
+        right_ = right;
+        rain_ = rain;
+        for (const auto& e : events) {
+            const auto i = static_cast<size_t>(e.type);
+            if (i >= gains_.size()) continue;
+            gains_[i] = EventIntensity(e.type, cfg);
+            events_.Push(e);
+        }
+        if (!cfg.translateAmbientRumble || cfg.ambientHapticsGain <= 0 || scale_ <= 0)
+            events_.Push({GameEventType::AmbientStop});
+    }
+
+    void Apply(DualSenseHapticSynth& synth, std::vector<GameEvent>& scratch) {
+        if (reset_) {
+            if (fade_) synth.BeginSoftSilence();
+            else synth.Reset();
+            reset_ = false;
+        }
+        if (!update_) return;
+        update_ = false;
+        synth.SetSpeakerOptions(speaker_, speakerGain_);
+        synth.UpdateContinuous(state_, scale_, timeMs_);
+        events_.Drain(scratch);
+        for (const auto& e : scratch) {
+            if (state_.scene.ownsRumble && e.type == GameEventType::VanillaRumbleAmbient) continue;
+            if (state_.scene.caughtItem && e.type == GameEventType::Interaction &&
+                e.intParam >= int(InteractionKind::Pickup) && e.intParam <= int(InteractionKind::Ammo)) continue;
+            synth.TriggerEvent(e, gains_[static_cast<size_t>(e.type)]);
+        }
+        synth.SetEnvironment(left_, right_, rain_);
+    }
+};
+} // namespace audio
+
 // Native Windows WASAPI 4-channel DualSense HD Haptics engine.
 // Automatically locates the physical USB DualSense 4-channel audio endpoint (VID_054C & PID_0CE6/0DF2),
 // opens it in WASAPI SHARED mode (coexists cleanly with DSX & never alters user's default audio output),
@@ -249,7 +313,8 @@ private:
     std::thread audioThread_;
 
     mutable std::mutex synthMtx_;
-    DualSenseHapticSynth synth_;
+    std::array<audio::RenderCommands, 2> commands_;
+    unsigned pending_ = 0;
     audio::AudioBatchLatency batchLatency_;
 
     std::string endpointName_;

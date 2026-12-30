@@ -147,7 +147,7 @@ bool MatchesReturn(const uint8_t* code, size_t length, uint8_t retImm) {
 bool VerifyRetArity(const uint8_t* addr, uint8_t retImm, size_t scanBytes) {
     const uintptr_t start = reinterpret_cast<uintptr_t>(addr);
     const uintptr_t base = reinterpret_cast<uintptr_t>(ImageBase());
-    uint8_t code[0x620]{}; // Longest optional interaction observer spans 0x611 bytes.
+    uint8_t code[0x17C0]{}; // Longest observer is XPawn's damage path, checked once at install.
     return IsBuildVerified() && start >= base && scanBytes <= sizeof(code) &&
            ContainsRange(ImageSize(), start - base, scanBytes) &&
            ReadFieldBytes(addr, 0, code, scanBytes) && MatchesReturn(code, scanBytes, retImm);
@@ -180,22 +180,44 @@ bool ReadFNameTextSeh(const uint8_t* entry, bool wide, char* out, size_t outSize
     return false;
 }
 
-int32_t FNameFindSeh(const uint8_t* const* data, int32_t num, const char* text) {
+int32_t FNameFindSeh(const uint8_t* const* data, int32_t num, const char* text,
+                     const char* second = nullptr, int32_t* secondIndex = nullptr, int32_t start = 0) {
     char buf[256];
+    int32_t first = -1;
     __try {
-        for (int32_t i = 0; i < num; ++i) {
+        for (int32_t i = start; i < num; ++i) {
             const uint8_t* entry = data[i];
             if (!entry) continue;
+            // Both input-lock getters start with I. Avoid decoding the rest
+            // of the table just to compare the two fixed names.
+            if (second && entry[kFNameEntryTextOffset] != 'I' && entry[kFNameEntryTextOffset] != 'i') continue;
             const uint32_t packed = *reinterpret_cast<const uint32_t*>(entry + kFNameEntryIndexFlagsOffset);
             if (static_cast<int32_t>(packed >> 1) != i) continue;
             const bool wide = (packed & kFNameEntryWideBit) != 0;
             if (!ReadFNameTextSeh(entry, wide, buf, sizeof(buf))) continue;
-            if (_stricmp(buf, text) == 0) return i;
+            if (first < 0 && _stricmp(buf, text) == 0) first = i;
+            if (second && *secondIndex < 0 && _stricmp(buf, second) == 0) *secondIndex = i;
+            if (first >= 0 && (!second || *secondIndex >= 0)) break;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return -1;
+        return first;
     }
-    return -1;
+    return first;
+}
+
+bool FindInputNames(int32_t& move, int32_t& look, int32_t& cursor) {
+    const uint8_t* const* data = nullptr;
+    int32_t num = 0;
+    if (!ReadGNames(&data, &num) || num <= 0) return false;
+    if (cursor < 0 || cursor >= num) cursor = 0;
+    const int32_t end = std::min(num, cursor + 1024);
+    if (!IsMemoryReadable(data + cursor, static_cast<size_t>(end - cursor)*sizeof(void*))) return false;
+    int32_t other = -1;
+    const auto first = FNameFindSeh(data, end, "IsMoveInputIgnored", "IsLookInputIgnored", &other, cursor);
+    cursor = end;
+    if (first > 0) move = first;
+    if (other > 0) look = other;
+    return cursor == num || (move > 0 && look > 0);
 }
 
 bool FNameText(int32_t index, char* out, size_t outSize) {

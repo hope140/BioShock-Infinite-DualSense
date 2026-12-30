@@ -22,7 +22,11 @@ inline Mode ChooseMode(const GameStateSnapshot& s, hooks::PadSource source, bool
 
 inline void Filter(std::vector<GameEvent>& events, Mode mode, const ModConfig& c) {
     std::erase_if(events, [&](const GameEvent& e) {
-        if (IsNavigation(e.type)) return mode != Mode::Menu || !c.enableMenuHaptics || c.menuHapticsGain <= 0;
+        if (IsNavigation(e.type)) {
+            const bool closed = e.type == GameEventType::MenuBack && e.intParam == 1 &&
+                                (mode == Mode::Gameplay || mode == Mode::Scripted);
+            return (!closed && mode != Mode::Menu) || !c.enableMenuHaptics || c.menuHapticsGain <= 0;
+        }
         if (mode == Mode::Silent || mode == Mode::Menu) return true;
         if (AmbientLevel(e.type)) return !c.translateAmbientRumble || c.ambientHapticsGain <= 0;
         if (mode != Mode::Gameplay) return true;

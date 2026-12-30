@@ -3,9 +3,13 @@
     Exercise a locally built player ZIP in isolation, without a game, installer or hardware test.
 .PARAMETER ZipPath
     ZIP with a matching .zip.sha256 sibling. Defaults to this checkout's VERSION.
+.PARAMETER ScenePreview
+    Verify the separate preview root and the single reviewed configuration override.
+.PARAMETER NoGui
+    Run file, deployment-recognition and offline console checks only.
 #>
 [CmdletBinding()]
-param([string]$ZipPath)
+param([string]$ZipPath, [switch]$ScenePreview, [switch]$NoGui)
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'release_files.ps1')
@@ -15,6 +19,10 @@ $root = Split-Path -Parent $PSScriptRoot
 $version = [IO.File]::ReadAllText((Join-Path $root 'VERSION')).Trim()
 if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid local VERSION.' }
 $name = "BioShock-Infinite-DualSense-V$version"
+if ($ScenePreview -or ($ZipPath -and [IO.Path]::GetFileName($ZipPath) -ceq "$name-ScenePreview-win32.zip")) {
+    $ScenePreview = $true
+    $name += '-ScenePreview'
+}
 if (!$ZipPath) { $ZipPath = Join-Path $root "dist\$name-win32.zip" }
 $zip = (Resolve-Path -LiteralPath $ZipPath).ProviderPath
 $digest = [IO.File]::ReadAllLines("$zip.sha256")
@@ -151,6 +159,19 @@ try {
         }
     }
     if (!$defaults.Count -or $defaults.Count -ne $documented.Count) { throw 'Documented configuration key count mismatch.' }
+    if ($ScenePreview) {
+        if ($documented['enable_scene_haptics'] -cne '0' -or $defaults['enable_scene_haptics'] -cne '1') {
+            throw 'Expected only the reviewed preview scene opt-in.'
+        }
+        $documented['enable_scene_haptics'] = '1'
+    }
+    $expectedConfig = [IO.File]::ReadAllText((Join-Path $root 'config\bsi_dualsense.ini'))
+    if ($ScenePreview) {
+        $expectedConfig = $expectedConfig -replace '(?m)^enable_scene_haptics = 0(?=\r?$)', 'enable_scene_haptics = 1'
+    }
+    if ([IO.File]::ReadAllText((Join-Path $package 'config\bsi_dualsense.ini')) -cne $expectedConfig) {
+        throw 'Packaged settings differ from the selected template.'
+    }
     foreach ($key in $defaults.Keys) {
         if ($defaults[$key] -cne $documented[$key]) { throw "Wrong documented default for $key." }
     }
@@ -166,25 +187,27 @@ try {
     & (Join-Path $package 'scripts\Run_Tests.ps1')
     if ($LASTEXITCODE -ne 0) { throw "Packaged offline tests exited with code $LASTEXITCODE." }
 
-    $control = Join-Path $package 'BSIDualSenseControl.exe'
-    # Windows PowerShell treats brackets in Start-Process -WorkingDirectory as wildcards.
-    foreach ($mode in '--smoke-test', '--smoke-test --compact') {
-        $start = [Diagnostics.ProcessStartInfo]::new($control, $mode)
-        $start.UseShellExecute = $false
-        $start.WorkingDirectory = $package
-        $start.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
-        $start.CreateNoWindow = $true
-        $process = [Diagnostics.Process]::Start($start)
-        try {
-            [void]$process.Handle
-            if (!$process.WaitForExit(30000)) {
-                if (!$process.HasExited) { $process.Kill(); [void]$process.WaitForExit(3000) }
-                throw 'Packaged GUI smoke test exceeded 30 seconds.'
-            }
-            if ($process.ExitCode -ne 0) { throw "Packaged GUI smoke test exited with code $($process.ExitCode)." }
-        } finally { $process.Dispose() }
-    }
-    Write-Host '[PASS] Hidden GUI, compact scrolling and fixed save bar.'
+    if (!$NoGui) {
+        $control = Join-Path $package 'BSIDualSenseControl.exe'
+        # Windows PowerShell treats brackets in Start-Process -WorkingDirectory as wildcards.
+        foreach ($mode in '--smoke-test', '--smoke-test --compact') {
+            $start = [Diagnostics.ProcessStartInfo]::new($control, $mode)
+            $start.UseShellExecute = $false
+            $start.WorkingDirectory = $package
+            $start.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
+            $start.CreateNoWindow = $true
+            $process = [Diagnostics.Process]::Start($start)
+            try {
+                [void]$process.Handle
+                if (!$process.WaitForExit(30000)) {
+                    if (!$process.HasExited) { $process.Kill(); [void]$process.WaitForExit(3000) }
+                    throw 'Packaged GUI smoke test exceeded 30 seconds.'
+                }
+                if ($process.ExitCode -ne 0) { throw "Packaged GUI smoke test exited with code $($process.ExitCode)." }
+            } finally { $process.Dispose() }
+        }
+        Write-Host '[PASS] Hidden GUI, compact scrolling and fixed save bar.'
+    } else { Write-Host '[SKIP] GUI smoke checks (-NoGui).' }
 
     # Only the disposable copy changes. A missing path or unrelated exception
     # cannot pass the negative check.

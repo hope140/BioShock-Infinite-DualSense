@@ -116,6 +116,20 @@ struct GameEvent {
     float param3 = 0.0f; // Extra continuous cue parameter (e.g. remaining mag ratio 0..1 on WeaponFired)
 };
 
+// Internal worker-to-render data only. No object identifiers or pointers.
+struct SceneTexture {
+    float windLeft = 0, windRight = 0;
+    float impactLeft = 0, impactRight = 0;
+    float impactHz = 0;
+    float rail = 0;
+    float rain = 0;
+    float machine = 0, machineHz = 0;
+    float cueLeft = 0, cueRight = 0, cueHz = 0;
+    struct Accent { float left = 0, right = 0, hz = 0; };
+    Accent additional[2]{};
+    bool ownsRumble = false, caughtItem = false;
+};
+
 struct GameStateSnapshot {
     uint64_t timestampMs = 0;
     bool inGameplay = false;
@@ -161,6 +175,8 @@ struct GameStateSnapshot {
     bool onSkyline = false;
     bool isFalling = false;
     bool isCrouched = false;
+    bool stationaryVelocity = false; // Valid ground velocity contradicts world-space displacement.
+    bool waitingForCatch = false;
     bool isOnStairs = false;
     float horizontalSpeedUu = 0.0f;  // UU/s for Sky-Line & locomotion modulation
     float verticalSpeedUu = 0.0f;    // UU/s signed vertical velocity (+up, -down)
@@ -175,9 +191,11 @@ struct GameStateSnapshot {
     uint16_t rawButtons = 0;
 
     // Session-local serials, never raw UE pointers. Zero is valid for simulated snapshots.
+    uint32_t worldEpoch = 0; // Pawn/map identity, stable across menu and scripted input locks.
     uint32_t playerGeneration = 0;
     uint32_t weaponGeneration = 0;
     uint32_t vigorGeneration = 0;
+    SceneTexture scene{};
 };
 
 } // namespace bsi_ds

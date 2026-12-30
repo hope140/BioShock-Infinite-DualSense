@@ -1,4 +1,5 @@
 #include "gui/live_controller_session.h"
+#include "common/feedback_clock.h"
 #include "bsi_version.h"
 
 #include "common/event_queue.h"
@@ -114,7 +115,7 @@ bool LiveControllerSession::ResetOutput(bool force) {
 
 void LiveControllerSession::ArmOutput(bool live, bool controller, int durationMs) {
     const uint64_t previous = output_.stopAtMs;
-    output_.Arm(GetTickCount64(), live, controller, durationMs);
+    output_.Arm(bsi_ds::FeedbackNowMs(), live, controller, durationMs);
     if (!previous || output_.stopAtMs < previous) outputWake_.notify_one();
 }
 
@@ -125,7 +126,7 @@ void LiveControllerSession::MonitorOutput() {
             outputWake_.wait(lock);
             continue;
         }
-        const uint64_t now = GetTickCount64();
+        const uint64_t now = bsi_ds::FeedbackNowMs();
         if (!output_.Expired(now)) {
             outputWake_.wait_for(lock, std::chrono::milliseconds(output_.stopAtMs - now));
             continue;
@@ -252,7 +253,7 @@ void LiveControllerSession::StartShowcase(int singleChapter, bool abCompare) {
     showcaseAbCompare_ = abCompare;
     showcaseSingleChapter_ = (singleChapter >= 0 && singleChapter < kShowcaseChapterCount) ? singleChapter : -1;
     showcaseChapter_ = (showcaseSingleChapter_ >= 0) ? showcaseSingleChapter_ : 0;
-    showcaseStartMs_ = GetTickCount64();
+    showcaseStartMs_ = bsi_ds::FeedbackNowMs();
     showcaseLastCueMs_ = 0;
     showcaseCueStep_ = 0;
     showcaseProgress_ = 0.0f;
@@ -775,7 +776,7 @@ void LiveControllerSession::Tick(uint64_t nowMs, bool gameRunning, uint32_t game
         audioHaptics_->SetBinding(binding_);
     }
     if (reconnected) engine_->OutputChanged();
-    if (output_.Expired(GetTickCount64())) {
+    if (output_.Expired(bsi_ds::FeedbackNowMs())) {
         if (output_.live) CancelPreviewLocked();
         ResetOutput(false);
     }
@@ -934,7 +935,7 @@ bsi_ds::LiveTelemetryData LiveControllerSession::OfflineDiagnostics() const {
     td.uncertainBinding = io.caps.binding.ambiguous;
     td.connectionKind = static_cast<uint8_t>(io.caps.connection);
     td.inputBridgeConnected = OfflineInputBridgeConnected();
-    td.outputConfirmed = io.confirmed && io.Responsive(GetTickCount64());
+    td.outputConfirmed = io.confirmed && io.Responsive(bsi_ds::FeedbackNowMs());
     td.usesDirectAudioHaptics = OfflineAudioActive();
     td.audioEndpointVolume = OfflineAudioVolumePercent();
     td.audioEndpointMuted = OfflineAudioMuted() ? 1 : 0;

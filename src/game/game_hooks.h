@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <vector>
 
+namespace bsi_ds::scene { struct Batch; struct View; }
+
 namespace bsi_ds::hooks {
 
 enum class PadSource : uint8_t { Missing, Bridge, Native };
@@ -98,17 +100,21 @@ bool Install(const ModConfig& cfg);
 void Uninstall();
 
 // Updates live config and whether a DualSense controller is currently active (gates vanilla rumble suppression).
-void SetRuntimeFlags(const ModConfig& cfg, bool dualSenseActive, bool sceneAudioReady = false);
+void SetRuntimeFlags(const ModConfig& cfg, bool dualSenseActive, bool sceneAudioReady = false,
+                     bool fourChannel = false);
 void BindInput(const DeviceBinding& binding);
-PadSource CurrentInput(uint64_t nowMs);
+void WaitForFeedback(uint32_t timeoutMs);
+bool DrainScene(scene::Batch& batch, scene::View& view);
 
 // Menu eligibility is independent of combat. A confirmed menu may still
 // receive fresh navigation input while its viewpoint clock is paused.
-void ConsumeStateAndEvents(GameStateSnapshot& outSnapshot,
+PadSource ConsumeStateAndEvents(GameStateSnapshot& outSnapshot,
                            std::vector<GameEvent>& outEvents,
                            uint64_t nowMs,
                            bool* menuActive = nullptr);
 
 HookStats GetStats();
+// Worker-only. Excludes the host's original view function and unselected callbacks.
+void LogSamplingCost();
 
 } // namespace bsi_ds::hooks

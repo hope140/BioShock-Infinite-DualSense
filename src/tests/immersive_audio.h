@@ -33,6 +33,47 @@ void TestImmersiveAudio() {
     GameEvent motor{VanillaRumbleAmbient, 1000};
     motor.param1 = 1.0f;
     motor.param2 = 0.35f;
+    {
+        // Same samples as the direct synth, even when several submissions
+        // precede a render callback. A hard reset wins over a pending fade.
+        audio::RenderCommands pending;
+        std::vector<GameEvent> scratch;
+        scratch.reserve(GameEventQueue::kCapacity);
+        ModConfig config;
+        GameStateSnapshot player{};
+        player.inGameplay = player.playerAlive = true;
+        player.inMenu = false;
+        player.weapon = WeaponCategory::Pistol;
+        GameEvent fire{WeaponFired, 1000, player.weapon};
+        GameEvent foot{Footstep, 1001};
+        foot.param1 = 0.8f;
+        DualSenseHapticSynth direct, buffered;
+        direct.Reset();
+        buffered.Reset();
+        direct.UpdateContinuous(player, config.masterIntensity * config.hapticsIntensity, 1001);
+        direct.TriggerEvent(fire, audio::EventIntensity(fire.type, config));
+        direct.TriggerEvent(foot, audio::EventIntensity(foot.type, config));
+        direct.SetEnvironment(0, 0, 0.15f);
+        pending.Submit(player, {fire}, config, 1000, 0, 0, 0);
+        pending.Submit(player, {foot}, config, 1001, 0, 0, 0.15f);
+        pending.Apply(buffered, scratch);
+        CHECK(scratch.size() == 2);
+        CHECK(render(direct, 10) == render(buffered, 10));
+        pending.Apply(buffered, scratch);
+        CHECK(render(direct, 10) == render(buffered, 10));
+        pending.Submit(player, {fire}, config, 1010, 0, 0, 0);
+        pending.Silence(false);
+        pending.Silence(true);
+        pending.Apply(buffered, scratch);
+        CHECK(inspect(render(buffered, 24)).peak == 0);
+        pending.Submit({}, {{MenuNavigate, 1040}}, config, 1040, 0, 0, 0);
+        pending.Apply(buffered, scratch);
+        CHECK(inspect(render(buffered, 24)).peak > 0);
+        pending.Submit(player, {motor}, config, 1100, 0, 0, 0);
+        pending.Submit(player, {{AmbientStop, 1105}}, config, 1105, 0, 0, 0);
+        pending.Apply(buffered, scratch);
+        CHECK(scratch.size() == 1 && scratch.front().type == AmbientStop);
+    }
     auto sustained = [&](size_t interval) {
         DualSenseHapticSynth synth;
         std::vector<float> pcm(320 * 48 * 4);

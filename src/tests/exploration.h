@@ -30,37 +30,60 @@ void TestExploration() {
     poll(1110, 0);
     poll(1120, a);
     poll(1121, 0); // Very short press, before the worker wakes up.
+    CHECK(take(1122).event.type == E::None);
+    CHECK(!input.MenuChanged(s, ex::MenuResult::Back, 1123));
+    CHECK(input.MenuChanged(s, ex::MenuResult::Confirm, 1124));
+    CHECK(!input.MenuChanged(s, ex::MenuResult::Confirm, 1125));
     const auto first = take(1127);
-    CHECK(first.menuActive && first.event.type == E::MenuConfirm && first.event.timestampMs == 1120);
+    CHECK(first.menuActive && first.event.type == E::MenuConfirm && first.event.timestampMs == 1124);
     CHECK(take(1128).event.type == E::None);
     poll(1130, a); // Contact bounce.
     CHECK(take(1131).event.type == E::None);
     poll(1200, 0);
     poll(1210, b);
+    CHECK(input.MenuChanged(s, ex::MenuResult::Back, 1211));
     CHECK(take(1211).event.type == E::MenuBack);
     for (uint64_t t = 1220; t <= 2000; t += 10) poll(t, b);
     CHECK(take(2000).event.type == E::None);
     poll(2001, 0);
     poll(2010, up);
-    const auto pausedView = take(2011); // No viewpoint for >700 ms, but confirmed UI and live input.
-    CHECK(pausedView.menuActive && pausedView.event.type == E::MenuNavigate);
-    unsigned repeats = 0;
-    uint64_t lastPulse = 2010;
-    for (uint64_t t = 2011; t <= 5210; ++t) {
+    const auto pausedView = take(2011);
+    CHECK(pausedView.menuActive && pausedView.event.type == E::None);
+    CHECK(input.MenuChanged(s, ex::MenuResult::Row, 2012));
+    CHECK(take(2012).event.type == E::MenuNavigate);
+    // Holding against a boundary never repeats on a timer. Later actual
+    // changes, including wrap-around and skipping a disabled row, each count once.
+    for (uint64_t t = 2013; t <= 5210; ++t) {
         poll(t, up);
-        auto pulse = take(t).event;
-        if (pulse.type == E::None) continue;
-        CHECK(pulse.type == E::MenuNavigate && t - lastPulse >= (repeats ? 170u : 420u));
-        ++repeats;
-        lastPulse = t;
+        CHECK(take(t).event.type == E::None);
     }
-    CHECK(repeats == 10);
+    CHECK(!ex::CommittedRow(-1, 0, 0) && !ex::CommittedRow(1, 1, 1));
+    CHECK(!ex::CommittedRow(1, 2, 1) && !ex::CommittedRow(0, -1, -1));
+    CHECK(ex::CommittedRow(0, 4, 4) && ex::CommittedRow(4, 2, 2));
+    CHECK(input.MenuChanged(s, ex::MenuResult::Row, 5210));
+    CHECK(take(5210).event.type == E::MenuNavigate);
     poll(5220, down);
-    CHECK(take(5221).event.type == E::MenuNavigate);
-    poll(5230, up);
-    CHECK(take(5231).event.type == E::None);
-    CHECK(!take(5500).menuActive); // Also lost input; menu context cannot survive reconnect.
-    poll(5510, 0);
+    CHECK(!input.MenuChanged(s, ex::MenuResult::Row, 5221));
+    CHECK(take(5221).event.type == E::None);
+    poll(5270, 0x0008);
+    CHECK(!input.MenuChanged(s, ex::MenuResult::Row, 5271));
+    CHECK(take(5271).event.type == E::None);
+    CHECK(!input.MenuChanged(s, ex::PostedMenuResult(2972300756u), 5272));
+    CHECK(take(5272).event.type == E::None); // A successful post alone is insufficient.
+    CHECK(input.MenuChanged(s, ex::MenuResult::Value, 5273, 24));
+    CHECK(take(5273).event.type == E::MenuNavigate);
+    CHECK(!input.MenuChanged(s, ex::PostedMenuResult(2972300756u), 5274));
+    CHECK(!input.MenuChanged(s, ex::MenuResult::Value, 5275, 24));
+    CHECK(ex::PostedMenuResult(3099526874u) == ex::MenuResult::None);
+    CHECK(ex::PostedMenuResult(3958124314u) == ex::MenuResult::Confirm);
+    CHECK(ex::PostedMenuResult(3168673696u) == ex::MenuResult::Back);
+    CHECK(ex::PostedMenuResult(1820361693u) == ex::MenuResult::Confirm);
+    CHECK(ex::IsGroundStep(0) && ex::IsGroundStep(3) && ex::IsGroundStep(8));
+    CHECK(!ex::IsGroundStep(1) && !ex::IsGroundStep(2) && !ex::IsGroundStep(9) &&
+          !ex::IsGroundStep(10) && !ex::IsGroundStep(11));
+    poll(5300, 0);
+    CHECK(!take(5551).menuActive);
+    poll(5560, 0);
     poll(5610, up);
     CHECK(!take(5610).menuActive);
 
@@ -98,18 +121,24 @@ void TestExploration() {
             }
             CHECK(axesValid && silent);
             CHECK(report(8100, bt, 255, 0, 0));
+            CHECK(take(8100).event.type == E::None);
+            CHECK(input.MenuChanged(s, ex::MenuResult::Row, 8101));
             CHECK(take(8101).event.type == E::MenuNavigate);
             report(8110, bt, 255, 0, 8);
             report(8200, bt, 255, 0, 0x28);
-            CHECK(take(8200).event.type == E::MenuConfirm);
+            CHECK(take(8200).event.type == E::None);
+            CHECK(input.MenuChanged(s, ex::MenuResult::Confirm, 8201));
+            CHECK(take(8202).event.type == E::MenuConfirm);
             report(8210, bt, 0, 255, 8);
             report(8310, bt, 0, 255, 0x48);
-            CHECK(take(8310).event.type == E::MenuBack);
+            CHECK(take(8310).event.type == E::None);
+            CHECK(input.MenuChanged(s, ex::MenuResult::Back, 8311));
+            CHECK(take(8312).event.type == E::MenuBack);
 
             // No pulse without an actual index transition. A held stick can
             // follow multiple real rows but cannot repeat against a boundary.
             auto change = [&](uint64_t now) {
-                input.SelectionChanged(s, now);
+                input.MenuChanged(s, ex::MenuResult::Row, now);
                 return take(now).event;
             };
             report(8350, bt, 128, 128, 8);
@@ -132,12 +161,13 @@ void TestExploration() {
             report(9710, bt, 128, 255, 8);
             CHECK(change(9715).type == E::MenuNavigate);
             report(9800, bt, 128, 255, 0); // d-pad and stick together
-            input.SelectionChanged(s, 9802);
+            input.MenuChanged(s, ex::MenuResult::Row, 9802);
             const auto dpad = take(9803).event;
             CHECK(dpad.type == E::MenuNavigate && dpad.param2 == 0);
             CHECK(change(9810).type == E::None);
             report(9920, bt, 128, 255, 0x28);
-            input.SelectionChanged(s, 9921);
+            CHECK(!input.MenuChanged(s, ex::MenuResult::Row, 9921));
+            CHECK(input.MenuChanged(s, ex::MenuResult::Confirm, 9922));
             CHECK(take(9922).event.type == E::MenuConfirm);
             report(9930, bt, 128, 255, 8);
             CHECK(change(9940).type == E::None);
@@ -151,6 +181,7 @@ void TestExploration() {
     poll(6000, 0);
     poll(6200, 0);
     poll(6400, a);
+    CHECK(input.MenuChanged(s, ex::MenuResult::Confirm, 6400));
     CHECK(take(6491).event.type == E::None); // Never replay delayed feedback.
     poll(6500, 0);
     poll(6600, b);
@@ -179,15 +210,17 @@ void TestExploration() {
     nativeAssigned = true;
     poll(7110, 0);
     poll(7210, b);
+    CHECK(input.MenuChanged(s, ex::MenuResult::Back, 7210));
     CHECK(take(7210).event.type == E::MenuBack);
     poll(7220, 0);
-    poll(7320, up);
+    poll(7380, up);
+    CHECK(input.MenuChanged(s, ex::MenuResult::Row, 7381));
     ++s.playerGeneration;
-    CHECK(take(7320).event.type == E::None);
-    poll(7330, 0);
-    poll(7430, a);
+    CHECK(take(7382).event.type == E::None);
+    poll(7390, 0);
+    poll(7490, a);
     source = Source::Missing;
-    CHECK(take(7430).event.type == E::None);
+    CHECK(take(7490).event.type == E::None);
 
     s.paused = false;
     nativeAssigned = false;
@@ -353,10 +386,14 @@ void TestStepSync() {
     }
     in = {};
     sample(7000, 0);
-    effect(7001);
+    CHECK(bsi_ds::hooks::exploration::FootSide("L_Foot") == 0);
+    CHECK(bsi_ds::hooks::exploration::FootSide("GenericHumanRFoot") == 1);
+    CHECK(bsi_ds::hooks::exploration::FootSide("LFoot_IKTarget") == -1);
+    in.PlayerEffect(&player, &player, 7001, 1);
     CHECK(take(7001).type == E::None); // No motion yet.
     sample(7020, 4);
-    CHECK(take(7020).timestampMs == 7001); // Animation fired one view early.
+    const auto early = take(7020);
+    CHECK(early.timestampMs == 7001 && early.intParam == 1); // Animation fired one view early.
     sample(7040, 4);
     sample(7140, 4);
     effect(7145);
@@ -398,4 +435,15 @@ void TestStepSync() {
     const auto replaced = take(8534);
     CHECK(replaced.type == E::Footstep && replaced.param2 == 1 && replaced.timestampMs == 8532);
     CHECK(replaced.intParam == estimate.intParam && take(8535).type == E::None);
+    in = {};
+    s.stationaryVelocity = true;
+    bool carried = true;
+    for (int i = 0; i <= 100; ++i) {
+        sample(9000 + i*10, i*5.f);
+        carried &= take(9000 + i*10).type == E::None;
+    }
+    CHECK(carried);
+    in.PlayerEffect(&player, &player, 10001, 1);
+    const auto real = take(10002);
+    CHECK(real.type == E::Footstep && real.param2 == 1 && real.intParam == 1);
 }

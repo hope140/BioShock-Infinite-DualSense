@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <type_traits>
 
 namespace bsi_ds::patterns {
@@ -148,6 +149,36 @@ bool ReadField(const void* base, size_t offset, T& out) {
     return true;
 }
 
+// A single short-lived copy of adjacent fields. ReadFieldBytes still checks
+// every page and guards the copy on each invocation. Never cache a page verdict.
+template<size_t Begin, size_t End>
+class FieldBlock {
+    static_assert(End > Begin && End - Begin <= 0x900);
+    uint8_t data_[End - Begin];
+    bool valid_;
+public:
+    explicit FieldBlock(const void* object)
+        : valid_(ReadFieldBytes(object, Begin, data_, sizeof(data_))) {}
+    explicit operator bool() const { return valid_; }
+
+    template<class T>
+    bool GetAt(size_t offset, T& out) const {
+        static_assert(std::is_trivially_copyable_v<T>);
+        if (!valid_ || offset < Begin || offset >= End || sizeof(T) > End - offset) return false;
+        std::memcpy(&out, data_ + (offset - Begin), sizeof(T));
+        return true;
+    }
+
+    template<size_t Offset, class T>
+    bool Get(T& out) const {
+        static_assert(std::is_trivially_copyable_v<T> && Offset >= Begin && Offset < End &&
+                      sizeof(T) <= End - Offset);
+        if (!valid_) return false;
+        std::memcpy(&out, data_ + (Offset - Begin), sizeof(T));
+        return true;
+    }
+};
+
 // Compares bytes at `addr` against `pattern` where `mask[i] == 'x'` must match and '?' is wildcard (for ASLR relocations).
 bool MatchMaskedPrologue(const uint8_t* addr, const uint8_t* pattern, const char* mask, size_t len);
 
@@ -159,5 +190,6 @@ bool VerifyRetArity(const uint8_t* addr, uint8_t retImm, size_t scanBytes = 0x26
 int32_t FNameCount();
 bool FNameText(int32_t index, char* out, size_t outSize);
 int32_t FNameFind(const char* text);
+bool FindInputNames(int32_t& move, int32_t& look, int32_t& cursor);
 
 } // namespace bsi_ds::patterns

@@ -1,4 +1,5 @@
 #include "transport/dualsense_audio_haptics.h"
+#include "common/feedback_clock.h"
 
 #include "common/logger.h"
 
@@ -1337,6 +1338,14 @@ void DualSenseHapticSynth::SetEnvironment(float lowLeft, float lowRight, float r
 
 void DualSenseHapticSynth::UpdateContinuous(const GameStateSnapshot& st, float intensityScale, uint64_t nowMs) {
     const float gain = std::clamp(intensityScale, 0.0f, 1.5f);
+    // Scene values have already been gated and scaled on the worker. A
+    // scripted frame can contain wind while all weapon controls are inactive.
+    if (st.scene.windLeft > 0 || st.scene.windRight > 0 ||
+        st.scene.impactLeft > 0 || st.scene.impactRight > 0 || st.scene.machine > 0 ||
+        st.scene.cueLeft > 0 || st.scene.cueRight > 0 ||
+        st.scene.additional[0].hz > 0 || st.scene.additional[1].hz > 0) StartFreshLayer();
+    immersive_.SetScene(gain > .01f ? st.scene : SceneTexture{});
+    if (st.scene.ownsRumble) immersive_.SetAmbient(0, 0);
     const bool suspended = !st.inGameplay || st.paused || st.inMenu || st.inLoading ||
                            st.inCinematic || st.inputLocked || !st.playerAlive || gain <= 0.01f;
     if (suspended) {
@@ -1356,7 +1365,9 @@ void DualSenseHapticSynth::UpdateContinuous(const GameStateSnapshot& st, float i
         skylineActive_ = true;
         skylineSpeedNorm_ = std::clamp(st.horizontalSpeedUu / 900.0f, 0.15f, 1.0f);
         skylineBrakeNorm_ = (st.skylineInputY < -0.05f) ? std::clamp(-st.skylineInputY, 0.0f, 1.0f) : 0.0f;
-        skylineGain_ = std::clamp((0.085f + 0.16f * skylineSpeedNorm_ + 0.07f * skylineBrakeNorm_) * gain, 0.0f, 0.44f);
+        // Modulate the existing physical roller rather than starting a second rail.
+        skylineGain_ = std::clamp((0.085f + 0.16f * skylineSpeedNorm_ + 0.07f * skylineBrakeNorm_) * gain +
+                                  0.09f * st.scene.rail, 0.0f, 0.44f);
     } else {
         skylineActive_ = false;
         skylineGain_ = 0.0f;
@@ -1792,7 +1803,7 @@ void DualSenseAudioHaptics::ClearStreamLocked() {
     mutedOrSilent_.store(false, std::memory_order_release);
     endpointVolumePercent_.store(255, std::memory_order_release);
     endpointName_.clear();
-    synth_.Reset();
+    commands_[pending_].Silence(false);
 }
 
 void DualSenseAudioHaptics::SetBinding(const DeviceBinding& binding) {
@@ -1809,7 +1820,7 @@ void DualSenseAudioHaptics::SetBinding(const DeviceBinding& binding) {
 bool DualSenseAudioHaptics::IsActive() const {
     const uint64_t stamp = lastReadyMs_.load(std::memory_order_acquire);
     return stamp && running_.load(std::memory_order_acquire) &&
-           audio::StreamHealth::Fresh(GetTickCount64(), stamp);
+           audio::StreamHealth::Fresh(bsi_ds::FeedbackNowMs(), stamp);
 }
 
 std::string DualSenseAudioHaptics::EndpointName() const {
@@ -1827,28 +1838,18 @@ bool DualSenseAudioHaptics::SubmitEventsAndState(const GameStateSnapshot& st,
                                                  const ModConfig& cfg,
                                                  uint64_t nowMs,
                                                  float lowLeft, float lowRight, float rain) {
-    const float scale = cfg.masterIntensity * cfg.hapticsIntensity;
     std::lock_guard<std::mutex> lk(synthMtx_);
     if (!cfg.enabled || !cfg.enableHaptics || !IsActive()) return false;
-    synth_.SetSpeakerOptions(cfg.enableControllerSpeaker, cfg.controllerSpeakerGain);
-    // Retire the previous weapon before admitting this tick's new voices.
-    synth_.UpdateContinuous(st, scale, nowMs);
-    if (!cfg.translateAmbientRumble || cfg.ambientHapticsGain <= 0 || scale <= 0.0f) {
-        synth_.TriggerEvent({GameEventType::AmbientStop}, 0);
-    }
+    commands_[pending_].Submit(st, events, cfg, nowMs, lowLeft, lowRight, rain);
     for (const auto& ev : events) {
-        const float gain = audio::EventIntensity(ev.type, cfg);
-        synth_.TriggerEvent(ev, gain);
-        if (gain > 0.01f) batchLatency_.Observe(ev);
+        if (audio::EventIntensity(ev.type, cfg) > 0.01f) batchLatency_.Observe(ev);
     }
-    synth_.SetEnvironment(lowLeft, lowRight, rain);
     return true;
 }
 
 void DualSenseAudioHaptics::SilenceAll(bool softFade) {
     std::lock_guard<std::mutex> lk(synthMtx_);
-    if (softFade) synth_.BeginSoftSilence();
-    else synth_.Reset();
+    commands_[pending_].Silence(softFade);
     batchLatency_.Cancel();
 }
 
@@ -1951,12 +1952,16 @@ void DualSenseAudioHaptics::RunStream(const DeviceBinding& binding, uint64_t gen
     const HANDLE waitHandles[] = {static_cast<HANDLE>(wakeEvent_), buffer.get()};
     const float sampleRate = static_cast<float>(mix->nSamplesPerSec);
     std::vector<float> samples(static_cast<size_t>(frames) * 4);
-    uint64_t lastVolumeCheck = GetTickCount64();
+    DualSenseHapticSynth synth;
+    synth.Reset();
+    std::vector<GameEvent> scratch;
+    scratch.reserve(GameEventQueue::kCapacity);
+    uint64_t lastVolumeCheck = bsi_ds::FeedbackNowMs();
     audio::StreamHealth health(lastVolumeCheck);
 
     while (current()) {
         const DWORD w = WaitForMultipleObjects(2, waitHandles, FALSE, 100);
-        uint64_t now = GetTickCount64();
+        uint64_t now = bsi_ds::FeedbackNowMs();
         if (!current() || w == WAIT_FAILED || health.Stalled(now)) break;
 
         if (now - lastVolumeCheck >= 250) {
@@ -1974,7 +1979,7 @@ void DualSenseAudioHaptics::RunStream(const DeviceBinding& binding, uint64_t gen
                     lastReadyMs_.store(0, std::memory_order_release);
                     mutedOrSilent_.store(!audible, std::memory_order_release);
                     batchLatency_.Cancel();
-                    synth_.Reset();
+                    commands_[pending_].Silence(false);
                 }
                 if (!audible) log::Info("USB Audio HD Haptics PAUSED: '%s' (vol=%u%%).", endpoint.name.c_str(), nextVol);
             }
@@ -1990,10 +1995,18 @@ void DualSenseAudioHaptics::RunStream(const DeviceBinding& binding, uint64_t gen
         audio::AudioBatchLatency::Batch batch{};
         float peak = 0.0f;
         if (audible) {
-            std::lock_guard<std::mutex> lock(synthMtx_);
-            if (current() && !health.Stalled(GetTickCount64())) {
-                batch = batchLatency_.Take();
-                peak = synth_.Render4Ch(samples.data(), available, sampleRate);
+            audio::RenderCommands* work = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(synthMtx_);
+                if (current() && !health.Stalled(bsi_ds::FeedbackNowMs())) {
+                    batch = batchLatency_.Take();
+                    work = &commands_[pending_];
+                    pending_ ^= 1;
+                }
+            }
+            if (work) {
+                work->Apply(synth, scratch);
+                peak = synth.Render4Ch(samples.data(), available, sampleRate);
             }
         }
 
@@ -2011,9 +2024,9 @@ void DualSenseAudioHaptics::RunStream(const DeviceBinding& binding, uint64_t gen
             }
         }
 
-        if (!current() || health.Stalled(GetTickCount64())) flags = AUDCLNT_BUFFERFLAGS_SILENT;
+        if (!current() || health.Stalled(bsi_ds::FeedbackNowMs())) flags = AUDCLNT_BUFFERFLAGS_SILENT;
         const HRESULT result = render->ReleaseBuffer(available, flags);
-        now = GetTickCount64();
+        now = bsi_ds::FeedbackNowMs();
         const bool wasReady = health.Ready();
         if (!health.Commit(now, SUCCEEDED(result), audible)) break;
         if (health.Ready()) {

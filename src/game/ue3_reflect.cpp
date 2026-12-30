@@ -48,18 +48,51 @@ int FindLinkOffset(const void* obj, int lo, int hi) {
     return -1;
 }
 
-const void* FindPropertyObject(const void* obj, std::initializer_list<const char*> names,
-                               const char* expectClass, uint32_t& outOffset) {
+struct Search {
+    PropertyRequest request;
+    size_t priority = request.names.size();
+    const void* match = nullptr;
+    uint32_t offset = 0;
+
+    void Consider(const void* field, const char* name) {
+        for (size_t i = 0; i < priority; ++i) {
+            const auto candidate = request.names.begin()[i];
+            if (!candidate || _stricmp(name, candidate) != 0) continue;
+            char type[64]{};
+            uint32_t value = 0;
+            if (!ClassNameOf(field, type, sizeof(type)) ||
+                (request.type && std::strcmp(type, request.type) != 0) ||
+                !patterns::ReadField(field, 0x48, value) || !value || value > 0x4000) return;
+            match = field;
+            offset = value;
+            priority = i;
+            return;
+        }
+    }
+
+    bool Commit() const {
+        if (!match || !request.offset) return false;
+        if (request.bit) {
+            uint32_t mask = 0;
+            if (!patterns::ReadField(match, 0x58, mask) || !mask || (mask & (mask - 1))) return false;
+            *request.bit = mask;
+        }
+        *request.offset = offset;
+        return true;
+    }
+};
+
+void WalkProperties(const void* obj, Search& a, Search& b) {
     const int nameOff = g_objNameOff.load(std::memory_order_relaxed);
-    if (!obj || !names.size() || nameOff < 0) return nullptr;
+    if (!obj || (!a.priority && !b.priority) || nameOff < 0) return;
     const void* cls = ObjectClassPtr(obj);
-    if (!cls) return nullptr;
+    if (!cls) return;
 
     const int childOff = FindLinkOffset(cls, nameOff + 0x1C, 0xC0);
     const void* first = nullptr;
-    if (childOff < 0 || !patterns::ReadField(cls, childOff, first)) return nullptr;
+    if (childOff < 0 || !patterns::ReadField(cls, childOff, first)) return;
     const int nextOff = FindLinkOffset(first, nameOff + 0x10, nameOff + 0x10);
-    if (nextOff < 0) return nullptr;
+    if (nextOff < 0) return;
 
     int superOff = -1;
     for (int off = nameOff + 0x14; off <= 0xC0 && superOff < 0; off += 4) {
@@ -74,13 +107,11 @@ const void* FindPropertyObject(const void* obj, std::initializer_list<const char
         superOff = off;
     }
 
-    const void* best = nullptr;
-    size_t priority = names.size();
     int remaining = 4096;
     const void* walkCls = cls;
     const void* ancestors[12]{};
     for (int level = 0; level < 12 && walkCls && remaining; ++level) {
-        for (int i = 0; i < level; ++i) if (ancestors[i] == walkCls) return best;
+        for (int i = 0; i < level; ++i) if (ancestors[i] == walkCls) return;
         ancestors[level] = walkCls;
         const void* cur = nullptr;
         if (!patterns::ReadField(walkCls, childOff, cur)) break;
@@ -93,26 +124,14 @@ const void* FindPropertyObject(const void* obj, std::initializer_list<const char
             if ((step & (step - 1)) == 0) checkpoint = cur;
             char nm[64] = {};
             if (ObjectName(cur, nm, sizeof(nm))) {
-                for (size_t i = 0; i < priority; ++i) {
-                    const char* name = names.begin()[i];
-                    if (!name || _stricmp(nm, name) != 0) continue;
-                    char type[64]{};
-                    uint32_t offset = 0;
-                    if (!ClassNameOf(cur, type, sizeof(type)) ||
-                        (expectClass && std::strcmp(type, expectClass) != 0) ||
-                        !patterns::ReadField(cur, 0x48, offset) || !offset || offset > 0x4000) break;
-                    best = cur;
-                    outOffset = offset;
-                    priority = i;
-                    if (!priority) return best;
-                    break;
-                }
+                a.Consider(cur, nm);
+                b.Consider(cur, nm);
+                if (!a.priority && !b.priority) return;
             }
             if (!patterns::ReadField(cur, nextOff, cur)) break;
         }
         if (superOff < 0 || !patterns::ReadField(walkCls, superOff, walkCls)) break;
     }
-    return best;
 }
 
 using FindFunctionFn = void* (__fastcall*)(void* self, void* edx, int32_t nameIndex, int32_t nameNumber, int32_t global);
@@ -165,7 +184,10 @@ int32_t ObjectNameIndex(const void* obj) {
 bool ObjectName(const void* obj, char* out, size_t outSize) {
     if (!out || outSize < patterns::kFNameTextBufMin) return false;
     out[0] = '\0';
-    const int32_t idx = ObjectNameIndex(obj);
+    // FNameText validates the name table and index once for this lookup.
+    const int nameOff = g_objNameOff.load(std::memory_order_relaxed);
+    int32_t idx = 0;
+    if (nameOff < 0 || !patterns::ReadField(obj, nameOff, idx)) return false;
     if (idx <= 0) return false;
     return patterns::FNameText(idx, out, outSize);
 }
@@ -215,15 +237,136 @@ bool ClassNameOf(const void* obj, char* out, size_t outSize) {
     return ObjectName(cls, out, outSize);
 }
 
+unsigned FindPair(const void* obj, PropertyRequest first, PropertyRequest second) {
+    Search a{first}, b{second};
+    WalkProperties(obj, a, b);
+    return (a.Commit() ? 1u : 0u) | (b.Commit() ? 2u : 0u);
+}
+
+void PropertyScan::Restart() {
+    owner_ = type_;
+    field_ = first_ = nullptr;
+    depth_ = walked_ = 0;
+    child_ = next_ = super_ = -1;
+    complete_ = false;
+}
+
+void PropertyScan::Fail(uint64_t now) {
+    Restart();
+    retry_ = now + (500u << failures_);
+    complete_ = ++failures_ >= 4;
+}
+
+unsigned PropertyScan::Advance(const void* obj, const void* type, uint64_t now, LookupBudget& budget,
+                               std::initializer_list<PropertyRequest> fields) {
+    if (!obj || !type || fields.size() > 8) return 0;
+    if (type != type_) { *this = {}; type_ = type; }
+    unsigned mask = 0, i = 0;
+    for (const auto& q : fields) {
+        if (q.offset) {
+            mask |= 1u << i;
+            if (!(resolved_ & (1u << i))) priority_[i] = unsigned(q.names.size());
+            *q.offset = offsets_[i];
+            if (q.bit) *q.bit = bits_[i];
+        }
+        ++i;
+    }
+    if (mask & ~requested_ & ~preferred_) {
+        retry_ = failures_ = 0;
+        Restart();
+    }
+    requested_ = mask;
+    if (complete_ || (preferred_ & mask) == mask || now < retry_ || !budget.Available())
+        return resolved_ & mask;
+    const int nameOff = g_objNameOff.load(std::memory_order_relaxed);
+    if (nameOff < 0 || ObjectClassPtr(obj) != type_) return 0;
+    if (child_ < 0) {
+        child_ = FindLinkOffset(type_, nameOff + 0x1C, 0xC0);
+        if (child_ < 0 || !patterns::ReadField(type_, child_, first_) ||
+            (next_ = FindLinkOffset(first_, nameOff + 0x10, nameOff + 0x10)) < 0) {
+            Fail(now);
+            return resolved_ & mask;
+        }
+        field_ = first_;
+        chain_[0] = type_;
+        for (int off = nameOff + 0x14; off <= 0xC0; off += 4) {
+            const void* p = nullptr;
+            if (off == child_ || !patterns::ReadField(type_, off, p) || !p || p == type_) continue;
+            char cls[64]{}, name[64]{};
+            if (ClassNameOf(p, cls, sizeof(cls)) && !std::strcmp(cls, "Class") &&
+                ObjectName(p, name, sizeof(name)) && std::strcmp(name, "Class")) {
+                super_ = off;
+                break;
+            }
+        }
+    } else {
+        const void* head = nullptr;
+        if (!patterns::ReadField(owner_, child_, head) || first_ != head) {
+            Fail(now);
+            return resolved_ & mask;
+        }
+    }
+    // Preserve other classes' share of the sample and bound malformed lists.
+    for (unsigned step = 0; step < 24 && budget.Available(); ++step) {
+        --budget.remaining;
+        if (!field_) {
+            const void* parent = nullptr;
+            if (super_ < 0 || depth_ == 11 || !patterns::ReadField(owner_, super_, parent) || !parent) {
+                complete_ = true;
+                break;
+            }
+            for (unsigned k = 0; k <= depth_; ++k) if (parent == chain_[k]) {
+                complete_ = true;
+                return resolved_ & mask;
+            }
+            owner_ = chain_[++depth_] = parent;
+            if (!patterns::ReadField(owner_, child_, first_)) { Fail(now); break; }
+            field_ = first_;
+            continue;
+        }
+        // Adjacent UFields usually share a small set of types. Cache only
+        // the type identity. Still validate the field and every read, and
+        // fully recheck a matching property's type and offset in Consider.
+        const void* cls = nullptr;
+        if (++walked_ > 4096 || !patterns::ReadField(field_, patterns::kUObjectClassOffset, cls) || !cls) {
+            Fail(now);
+            break;
+        }
+        auto& cached = fieldTypes_[(reinterpret_cast<uintptr_t>(cls) >> 5) & 15u];
+        if (cached != cls || !step) {
+            if (!FieldLike(field_)) { Fail(now); break; }
+            cached = cls;
+        }
+        char name[64]{};
+        if (ObjectName(field_, name, sizeof(name))) {
+            i = 0;
+            for (const auto& q : fields) {
+                if (q.offset && priority_[i]) {
+                    Search candidate{q};
+                    candidate.priority = priority_[i];
+                    candidate.Consider(field_, name);
+                    if (candidate.Commit()) {
+                        priority_[i] = unsigned(candidate.priority);
+                        if (!priority_[i]) preferred_ |= 1u << i;
+                        offsets_[i] = *q.offset;
+                        if (q.bit) bits_[i] = *q.bit;
+                        resolved_ |= 1u << i;
+                    }
+                }
+                ++i;
+            }
+        }
+        const void* next = nullptr;
+        if (!patterns::ReadField(field_, next_, next) || next == field_) { Fail(now); break; }
+        field_ = next;
+        if ((preferred_ & mask) == mask) break;
+    }
+    return resolved_ & mask;
+}
+
 bool FindBoolPropertyBit(const void* obj, const char* propName, uint32_t* outByteOff, uint32_t* outMask) {
-    if (!outByteOff || !outMask || !propName) return false;
-    uint32_t off = 0, mask = 0;
-    const void* p = FindPropertyObject(obj, {propName}, "BoolProperty", off);
-    if (!p || !patterns::ReadField(p, 0x58, mask)) return false;
-    if (mask == 0 || (mask & (mask - 1)) != 0) return false;
-    *outByteOff = off;
-    *outMask = mask;
-    return true;
+    return propName && outByteOff && outMask &&
+           FindPair(obj, {{propName}, "BoolProperty", outByteOff, outMask}, {}) != 0;
 }
 
 bool FindPropertyOffset(const void* obj, const char* propName, const char* expectClass, uint32_t* outByteOff) {
@@ -232,7 +375,7 @@ bool FindPropertyOffset(const void* obj, const char* propName, const char* expec
 
 bool FindAnyPropertyOffset(const void* obj, std::initializer_list<const char*> names,
                            const char* expectClass, uint32_t* outByteOff) {
-    return outByteOff && FindPropertyObject(obj, names, expectClass, *outByteOff) != nullptr;
+    return outByteOff && FindPair(obj, {names, expectClass, outByteOff}, {}) != 0;
 }
 
 bool CallByNameIndex(void* obj, int32_t fnameIndex, void* parms) {
