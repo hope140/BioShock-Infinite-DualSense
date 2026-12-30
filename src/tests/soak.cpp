@@ -250,9 +250,12 @@ void Simulate(unsigned hours) {
             caps.usesDirectAudioHaptics = cycle % 4 == 0;
             engine.OutputChanged();
         }
+        uint32_t order = 0;
         auto push = [&](E type, float amount = 0.0f) {
             GameEvent e{type, now, s.weapon, s.vigor};
             e.weaponGeneration = s.weaponGeneration;
+            e.playerGeneration = s.playerGeneration;
+            e.sequence = ++order;
             e.param1 = amount;
             queue.Push(e);
         };
@@ -280,7 +283,7 @@ void Simulate(unsigned hours) {
         }
         queue.Drain(events);
         Check(events.size() <= GameEventQueue::kCapacity && events.capacity() == capacity, "Queue exceeded bound");
-        pipeline.Prepare(events, cfg, suspended ? immersion::Mode::Silent : immersion::Mode::Gameplay, now);
+        pipeline.Prepare(events, cfg, suspended ? immersion::Mode::Silent : immersion::Mode::Gameplay, now,0,0,0,0,&s);
         if (phase == 32000) {
             Check(events.size() == GameEventQueue::kCapacity && events.back().type == E::WeaponFired &&
                   events[events.size() - 2].type == E::ShieldBreak, "Critical backlog event lost");

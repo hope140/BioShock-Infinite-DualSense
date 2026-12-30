@@ -124,7 +124,9 @@ void TestGameStability() {
     state.playerAlive = true;
     CHECK(!CanHandleRumble(false, 1000, state, 1000));
     CHECK(!CanHandleRumble(true, 0, state, 1000));
-    CHECK(CanHandleRumble(true, 1000, state, 1700));
+    CHECK(CanHandleRumble(true, 1000, state, 1180));
+    CHECK(!CanHandleRumble(true, 1000, state, 1181));
+    CHECK(!CanHandleRumble(true, 1000, state, 1700));
     CHECK(!CanHandleRumble(true, 1701, state, 1701)); // Stale sampler.
     CHECK(!CanHandleRumble(true, 299, state, 1000));  // Stalled output worker.
     CHECK(CanHandleRumble(true, 1000, state, 999));   // Callback advanced the clock.
@@ -146,9 +148,14 @@ void TestGameStability() {
     pad.Observe(0, true, 1000, 123, 241, 0x1010);
     pad.Observe(1, false, 1001);
     CHECK(pad.Apply(state, 1002));
+    CHECK(!pad.ChangedSource(hooks::PadSource::Native,1180));
+    CHECK(pad.ChangedSource(hooks::PadSource::Native,1181));
+    CHECK(pad.ChangedSource(hooks::PadSource::Missing,1002));
+    CHECK(pad.ChangedSource(hooks::PadSource::Bridge,1002));
     CHECK(state.rawLeftTrigger == 123 && state.rawRightTrigger == 241 && state.rawButtons == 0x1010);
     pad.Observe(0, false, 1003);
     CHECK(!pad.Apply(state, 1003));
+    CHECK(pad.ChangedSource(hooks::PadSource::Native,1004));
     CHECK(state.rawLeftTrigger == 0 && state.rawRightTrigger == 0 && state.rawButtons == 0);
     pad.Observe(0, true, 1004, 222, 200, 1);
     CHECK(pad.Apply(state, 1005));

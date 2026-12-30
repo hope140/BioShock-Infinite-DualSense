@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cmath>
 
 namespace bsi_ds {
 
@@ -50,6 +51,7 @@ enum class SurfaceMaterial : uint8_t {
     Gravel,
     Water,
     Stairs,
+    Ceramic, HollowWood, HollowMetal, Brick,
 };
 
 enum class DamageKind : uint8_t {
@@ -84,10 +86,10 @@ enum class GameEventType : uint8_t {
     MeleeExecution,        // Sky-Hook melee execution started
     SkylineAttach,         // Latched onto Sky-Line / Freight Hook
     SkylineDetach,         // Jumped / detached from Sky-Line
-    GroundLanding,         // Landed from fall (param1 = impactIntensity 0..1; surface = ground material)
+    GroundLanding,         // Pawn landing effect (param1 = impact; param2 = peak descent UU/s; surface = material)
     VanillaRumbleAmbient,  // Un-attributed explosion / environmental rumble (param1=left 0..1, param2=right 0..1)
     MenuNavigate, MenuConfirm, MenuBack,
-    Footstep,              // param1=strength, param2=1 for player effect (0 for estimate), intParam=side, surface=material
+    Footstep,              // param1=strength, param2=1 for player effect, intParam=side, surface=material
     AmbientStop,           // Release only the ambient layer, never a combat event
     Interaction,           // intParam = InteractionKind, four-channel grip cue only
     JumpTakeoff,           // Dedicated jump takeoff (never muted by combat or disabled interactions)
@@ -114,6 +116,13 @@ struct GameEvent {
     float dirX = 0.0f;   // Player-relative horizontal direction: -1=left, +1=right (0,0 = non-directional)
     float dirY = 0.0f;   // Player-relative horizontal direction: +1=front, -1=back
     float param3 = 0.0f; // Extra continuous cue parameter (e.g. remaining mag ratio 0..1 on WeaponFired)
+    // Internal capture provenance. Zero identifies legacy previews and tests.
+    uint64_t capturedUs = 0;
+    uint32_t sequence = 0, worldEpoch = 0, playerGeneration = 0;
+    uint32_t vigorGeneration = 0, action = 0;
+    bool inferred = false;
+    uint64_t submitMs = 0; // worker submission for admitted PCM events
+    uint64_t separateMotorMs = 0; // proven new, long native source after a dedicated cue
 };
 
 // Internal worker-to-render data only. No object identifiers or pointers.
@@ -121,13 +130,36 @@ struct SceneTexture {
     float windLeft = 0, windRight = 0;
     float impactLeft = 0, impactRight = 0;
     float impactHz = 0;
-    float rail = 0;
+    float rail = 0; // Wwise evidence only, never a proxy for physical travel
+    float railMotion = 0, railSlope = 0, railTurn = 0, railElectric = 0;
     float rain = 0;
     float machine = 0, machineHz = 0;
     float cueLeft = 0, cueRight = 0, cueHz = 0;
-    struct Accent { float left = 0, right = 0, hz = 0; };
-    Accent additional[2]{};
+    struct Accent { float left = 0, right = 0, hz = 0; bool result = false; };
+    Accent additional[3]{};
+    float machinePan = 0; // signed listener-relative direction, 0 if unlocated
+    bool cueResult = false;
     bool ownsRumble = false, caughtItem = false;
+    float nativePitch = 0; // Hz offset on an existing translated motor only
+};
+
+// Validated copies only. Never transfer UE pointers to the worker.
+struct WaveObservation {
+    uint64_t observed = 0, onset = 0;
+    uint32_t serial = 0;
+    int length = 0, amplitude = 0, function = 0;
+    bool sustained = false;
+};
+struct WeatherObservation {
+    uint64_t observed = 0;
+    float intensity = 0, x = 0, y = 0;
+    uint8_t gust = 0;
+};
+struct SupportObservation {
+    uint64_t observed = 0;
+    uint32_t serial = 0;
+    float speed = 0, vertical = 0, relative = 0;
+    bool displaced = false;
 };
 
 struct GameStateSnapshot {
@@ -175,7 +207,6 @@ struct GameStateSnapshot {
     bool onSkyline = false;
     bool isFalling = false;
     bool isCrouched = false;
-    bool stationaryVelocity = false; // Valid ground velocity contradicts world-space displacement.
     bool waitingForCatch = false;
     bool isOnStairs = false;
     float horizontalSpeedUu = 0.0f;  // UU/s for Sky-Line & locomotion modulation
@@ -191,11 +222,26 @@ struct GameStateSnapshot {
     uint16_t rawButtons = 0;
 
     // Session-local serials, never raw UE pointers. Zero is valid for simulated snapshots.
+    uint32_t inputEpoch = 0; // Slot loss/source changes, including a reconnect between drains.
     uint32_t worldEpoch = 0; // Pawn/map identity, stable across menu and scripted input locks.
     uint32_t playerGeneration = 0;
     uint32_t weaponGeneration = 0;
     uint32_t vigorGeneration = 0;
+    WaveObservation wave{};
+    SupportObservation support{};
+    WeatherObservation weather{};
+    uint64_t nativeSampleAt = 0;
+    int nativeSegmentMs = 0;
+    float velocityX = 0, velocityY = 0;
     SceneTexture scene{};
+
+    // Both velocity components are from the same validated pawn displacement.
+    // This is a travel estimate, not an additional attachment signal.
+    float RailSpeed() const {
+        if (!onSkyline || !std::isfinite(horizontalSpeedUu) || !std::isfinite(verticalSpeedUu) ||
+            horizontalSpeedUu<0 || horizontalSpeedUu>3500 || std::abs(verticalSpeedUu)>4000) return 0;
+        return std::sqrt(horizontalSpeedUu*horizontalSpeedUu+verticalSpeedUu*verticalSpeedUu);
+    }
 };
 
 } // namespace bsi_ds

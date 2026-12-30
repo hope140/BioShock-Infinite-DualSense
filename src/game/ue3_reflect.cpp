@@ -62,7 +62,7 @@ struct Search {
             uint32_t value = 0;
             if (!ClassNameOf(field, type, sizeof(type)) ||
                 (request.type && std::strcmp(type, request.type) != 0) ||
-                !patterns::ReadField(field, 0x48, value) || !value || value > 0x4000) return;
+                !patterns::ReadField(field, 0x48, value) || (!value && !request.allowZero) || value > 0x4000) return;
             match = field;
             offset = value;
             priority = i;
@@ -78,6 +78,7 @@ struct Search {
             *request.bit = mask;
         }
         *request.offset = offset;
+        if (request.metadata) *request.metadata = match;
         return true;
     }
 };
@@ -248,17 +249,18 @@ void PropertyScan::Restart() {
     field_ = first_ = nullptr;
     depth_ = walked_ = 0;
     child_ = next_ = super_ = -1;
+    childCursor_ = superCursor_ = 0;
     complete_ = false;
 }
 
 void PropertyScan::Fail(uint64_t now) {
     Restart();
     retry_ = now + (500u << failures_);
-    complete_ = ++failures_ >= 4;
+    if (failures_ < 5) ++failures_; // transient unreadable metadata can recover
 }
 
 unsigned PropertyScan::Advance(const void* obj, const void* type, uint64_t now, LookupBudget& budget,
-                               std::initializer_list<PropertyRequest> fields) {
+                               std::initializer_list<PropertyRequest> fields, bool inlineStruct) {
     if (!obj || !type || fields.size() > 8) return 0;
     if (type != type_) { *this = {}; type_ = type; }
     unsigned mask = 0, i = 0;
@@ -268,6 +270,7 @@ unsigned PropertyScan::Advance(const void* obj, const void* type, uint64_t now, 
             if (!(resolved_ & (1u << i))) priority_[i] = unsigned(q.names.size());
             *q.offset = offsets_[i];
             if (q.bit) *q.bit = bits_[i];
+            if (q.metadata) *q.metadata = metadata_[i];
         }
         ++i;
     }
@@ -279,26 +282,27 @@ unsigned PropertyScan::Advance(const void* obj, const void* type, uint64_t now, 
     if (complete_ || (preferred_ & mask) == mask || now < retry_ || !budget.Available())
         return resolved_ & mask;
     const int nameOff = g_objNameOff.load(std::memory_order_relaxed);
-    if (nameOff < 0 || ObjectClassPtr(obj) != type_) return 0;
+    if (nameOff < 0 || (inlineStruct ? obj != type_ : ObjectClassPtr(obj) != type_)) return 0;
+    unsigned steps = 0;
+    auto step = [&] { return steps++ < 24 && budget.Take(); };
     if (child_ < 0) {
-        child_ = FindLinkOffset(type_, nameOff + 0x1C, 0xC0);
-        if (child_ < 0 || !patterns::ReadField(type_, child_, first_) ||
-            (next_ = FindLinkOffset(first_, nameOff + 0x10, nameOff + 0x10)) < 0) {
+        if (!childCursor_) childCursor_ = nameOff+0x1C;
+        for (; childCursor_<=0xC0; childCursor_+=4) {
+            if (!step()) return resolved_ & mask;
+            const void* candidate = nullptr;
+            if (!patterns::ReadField(type_,childCursor_,candidate)) break;
+            if (candidate && FieldLike(candidate)) {
+                child_ = childCursor_;
+                first_ = candidate;
+                break;
+            }
+        }
+        if (child_ < 0) {
             Fail(now);
             return resolved_ & mask;
         }
         field_ = first_;
         chain_[0] = type_;
-        for (int off = nameOff + 0x14; off <= 0xC0; off += 4) {
-            const void* p = nullptr;
-            if (off == child_ || !patterns::ReadField(type_, off, p) || !p || p == type_) continue;
-            char cls[64]{}, name[64]{};
-            if (ClassNameOf(p, cls, sizeof(cls)) && !std::strcmp(cls, "Class") &&
-                ObjectName(p, name, sizeof(name)) && std::strcmp(name, "Class")) {
-                super_ = off;
-                break;
-            }
-        }
     } else {
         const void* head = nullptr;
         if (!patterns::ReadField(owner_, child_, head) || first_ != head) {
@@ -306,10 +310,31 @@ unsigned PropertyScan::Advance(const void* obj, const void* type, uint64_t now, 
             return resolved_ & mask;
         }
     }
-    // Preserve other classes' share of the sample and bound malformed lists.
-    for (unsigned step = 0; step < 24 && budget.Available(); ++step) {
-        --budget.remaining;
+    if (next_ < 0) {
+        if (!step()) return resolved_ & mask;
+        next_ = inlineStruct ? nameOff + 0x10 : FindLinkOffset(first_, nameOff+0x10, nameOff+0x10);
+        if (next_ < 0) { Fail(now); return resolved_ & mask; }
+    }
+    // Parent lookup is needed only once the local fields are exhausted.
+    bool checkedField = false;
+    for (;;) {
         if (!field_) {
+            if (!inlineStruct && super_ < 0) {
+                if (!superCursor_) superCursor_ = nameOff+0x14;
+                for (; superCursor_<=0xC0; superCursor_+=4) {
+                    if (!step()) return resolved_ & mask;
+                    const void* p = nullptr;
+                    if (superCursor_ == child_ || !patterns::ReadField(type_,superCursor_,p) ||
+                        !p || p == type_) continue;
+                    char cls[64]{}, name[64]{};
+                    if (ClassNameOf(p,cls,sizeof(cls)) && !std::strcmp(cls,"Class") &&
+                        ObjectName(p,name,sizeof(name)) && std::strcmp(name,"Class")) {
+                        super_ = superCursor_;
+                        break;
+                    }
+                }
+            }
+            if (!step()) return resolved_ & mask;
             const void* parent = nullptr;
             if (super_ < 0 || depth_ == 11 || !patterns::ReadField(owner_, super_, parent) || !parent) {
                 complete_ = true;
@@ -324,6 +349,7 @@ unsigned PropertyScan::Advance(const void* obj, const void* type, uint64_t now, 
             field_ = first_;
             continue;
         }
+        if (!step()) return resolved_ & mask;
         // Adjacent UFields usually share a small set of types. Cache only
         // the type identity. Still validate the field and every read, and
         // fully recheck a matching property's type and offset in Consider.
@@ -333,9 +359,10 @@ unsigned PropertyScan::Advance(const void* obj, const void* type, uint64_t now, 
             break;
         }
         auto& cached = fieldTypes_[(reinterpret_cast<uintptr_t>(cls) >> 5) & 15u];
-        if (cached != cls || !step) {
+        if (cached != cls || !checkedField) {
             if (!FieldLike(field_)) { Fail(now); break; }
             cached = cls;
+            checkedField = true;
         }
         char name[64]{};
         if (ObjectName(field_, name, sizeof(name))) {
@@ -350,6 +377,7 @@ unsigned PropertyScan::Advance(const void* obj, const void* type, uint64_t now, 
                         if (!priority_[i]) preferred_ |= 1u << i;
                         offsets_[i] = *q.offset;
                         if (q.bit) bits_[i] = *q.bit;
+                        metadata_[i] = candidate.match;
                         resolved_ |= 1u << i;
                     }
                 }

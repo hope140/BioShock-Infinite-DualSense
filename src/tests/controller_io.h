@@ -13,6 +13,7 @@ void TestControllerIo() {
         bool entered = false;
         bool timedOut = false;
         bool failNext = false;
+        std::atomic<bool> replacement{false};
         bool rejectReset = false;
         unsigned resets = 0;
         std::vector<ControllerOutputFrame> writes;
@@ -25,7 +26,7 @@ void TestControllerIo() {
             caps.connection = ConnectionKind::Usb;
             caps.dsxIndex = 0;
             caps.dsxConnectedCount = 1;
-            caps.dsxMac = "AA:11:22:33:44:55";
+            caps.dsxMac = replacement.load() ? "AA:11:22:33:44:66" : "AA:11:22:33:44:55";
             return true;
         }
         ResetTarget OutputTarget(const BackendCapabilities& caps) const override {
@@ -174,6 +175,84 @@ void TestControllerIo() {
     CHECK(guarded.Reset(true));
     guarded.Shutdown();
     CHECK(blocked->writes.empty() && blocked->resets == 0);
+
+    // A pause invalidates queued writes but not a live world instance.
+    auto simulated = std::make_unique<SlowDevice>();
+    auto* sim = simulated.get();
+    sim->Release();
+    ControllerIo session(cfg,{},std::make_unique<TransportManager>(cfg,std::move(simulated)));
+    CHECK(until([&]{ return session.Snapshot().Connected(); }));
+    auto before = session.Snapshot();
+    FeedbackEngine gameplay(cfg);
+    auto player = MakeBaseGameplayState(1000);
+    ControllerOutputFrame command{};
+    CHECK(gameplay.Tick(player,{},1000,true,before.caps,command));
+    CHECK(session.Submit(command,before.epoch));
+    CHECK(until([&]{ return session.Snapshot().confirmed; }));
+    before = session.Snapshot();
+    scene::Tracker world;
+    scene::Batch batch;
+    auto lift = scene::Posted(1156542184u,7,81);
+    lift.ms = 1000;
+    batch.Push(lift);
+    scene::View view{0,0,0,0,true};
+    batch.Push({scene::Kind::Position,7,0,1000,0,0,15});
+    const auto start = world.Update(batch,view,player,immersion::Mode::Gameplay,1000,.34f);
+    CHECK(start.machine > 0);
+    player.paused = true;
+    batch.Clear();
+    world.Update(batch,view,player,immersion::Mode::Silent,1010,.34f);
+    CHECK(gameplay.Tick(player,{},1010,false,before.caps,command) && command.resetToUserProfile);
+    CHECK(session.Submit(command,before.epoch));
+    const auto pausedIo = session.Snapshot();
+    CHECK(pausedIo.epoch != before.epoch && pausedIo.route == before.route);
+    world.Update(batch,view,player,immersion::Mode::Menu,1020,.34f,before.route != pausedIo.route);
+    player.paused = false;
+    batch.Push({scene::Kind::Position,7,0,1120,0,0,15});
+    CHECK(world.Update(batch,view,player,immersion::Mode::Gameplay,1120,.34f).machine == start.machine);
+    CHECK(until([&]{ std::lock_guard lock(sim->mutex); return sim->resets == 1; }));
+    CHECK(session.Submit(left,pausedIo.epoch));
+    CHECK(until([&]{ return session.Snapshot().confirmed; }));
+    session.RenewControl(pausedIo.epoch,FeedbackNowMs());
+    CHECK(until([&]{ std::lock_guard lock(sim->mutex); return sim->resets == 2; }));
+    CHECK(!session.Submit(left,pausedIo.epoch));
+    auto old = right;
+    old.hapticEventMs = FeedbackNowMs()-300;
+    CHECK(session.Submit(old,session.Snapshot().epoch));
+    CHECK(until([&]{ return session.Snapshot().expiredPulses == 1; }));
+    // A command lease expiry is not a topology change. An actual write
+    // failure and a different pad occupying the same DSX slot both are.
+    const auto leased = session.Snapshot();
+    CHECK(leased.route == before.route);
+    {
+        std::lock_guard lock(sim->mutex);
+        sim->failNext = true;
+    }
+    CHECK(session.Submit(left,leased.epoch));
+    CHECK(until([&]{ return session.Snapshot().failedWrites != 0; }));
+    auto disconnected = session.Snapshot();
+    CHECK(disconnected.route != leased.route && !session.Submit(left,leased.epoch));
+    batch.Clear();
+    CHECK(!world.Update(batch,view,player,immersion::Mode::Gameplay,1130,.34f,
+                        disconnected.route != leased.route).machine);
+    CHECK(until([&]{ return session.Snapshot().Connected(); }));
+    const auto rebound = session.Snapshot();
+    CHECK(!world.Update(batch,view,player,immersion::Mode::Gameplay,1140,.34f).machine);
+    lift.ms = 1150;
+    batch.Push(lift);
+    CHECK(world.Update(batch,view,player,immersion::Mode::Gameplay,1150,.34f).machine > 0);
+    sim->replacement.store(true);
+    CHECK(session.Submit(left,rebound.epoch));
+    CHECK(until([&]{ return session.Snapshot().route != rebound.route; }));
+    CHECK(!session.Submit(left,rebound.epoch));
+    CHECK(until([&]{ return session.Snapshot().Connected() &&
+                            session.Snapshot().caps.dsxMac == "AA:11:22:33:44:66"; }));
+    batch.Clear();
+    CHECK(!world.Update(batch,view,player,immersion::Mode::Gameplay,1160,.34f,
+                        session.Snapshot().route != rebound.route).machine);
+    CHECK(!world.Update(batch,view,player,immersion::Mode::Gameplay,1170,.34f).machine);
+    session.Shutdown();
+    CHECK(!sim->writes.empty() && !sim->writes.back().hasHapticPulse);
 
     DeviceBinding originalPad{};
     originalPad.hidPath = L"same";

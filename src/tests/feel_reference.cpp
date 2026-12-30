@@ -3,6 +3,8 @@
 #include "common/config.h"
 #include "common/feedback_engine.h"
 #include "common/weapon_catalog.h"
+#include "game/feedback_state.h"
+#include "game/exploration.h"
 #include "transport/dsx_protocol.h"
 #include "transport/dualsense_audio_haptics.h"
 #include "transport/dualsense_hid_backend.h"
@@ -146,7 +148,7 @@ struct Trace {
     int cases = 0, ticks = 0, pulses = 0, packets = 0, audible = 0;
     Trace() {
         Require(out.good(), "Cannot create trace.tsv");
-        out << "profile\tscenario\tms\tevent\ttriggers\tpulses\tdsx\tusb\tbluetooth\tpcm48k4ch\n";
+        out << "profile\tscenario\tms\tevent\ttriggers\tpulses\tdsx\tusb\tbluetooth\tpcm48k4ch\ttriggerState\n";
     }
 
     template<class Step>
@@ -155,6 +157,7 @@ struct Trace {
         FeedbackEngine engines[] = { FeedbackEngine(config), FeedbackEngine(config), FeedbackEngine(config) };
         DualSenseHapticSynth synth;
         HidState hid;
+        TriggerCommand left[3]{}, right[3]{};
         GameStateSnapshot s{};
         s.inGameplay = s.playerAlive = s.hasShield = s.vigorHasEnoughSalts = true;
         s.inMenu = false;
@@ -175,7 +178,7 @@ struct Trace {
             std::vector<GameEvent> events;
             if (ev.type != Event::None) events.push_back(ev);
 
-            std::ostringstream triggers, pulsesThisTick, packetsThisTick;
+            std::ostringstream triggers, pulsesThisTick, packetsThisTick, applied;
             std::string usb, bt;
             for (int route = 0; route < 3; ++route) {
                 BackendCapabilities caps{};
@@ -188,11 +191,16 @@ struct Trace {
                 const bool sent = engines[route].Tick(s, events, now, t == 0, caps, frame);
                 if (sent) {
                     AppendFrame(triggers, pulsesThisTick, route, frame);
+                    if (frame.resetToUserProfile) left[route] = right[route] = TriggerCommand::MakeOff();
+                    if (frame.hasLeftTrigger) left[route] = frame.leftTrigger;
+                    if (frame.hasRightTrigger) right[route] = frame.rightTrigger;
                     packetsThisTick << route << ':' << BuildDsxPacketJson(frame, 0) << '\n';
                     if (frame.hasHapticPulse) ++pulses;
                     ++packets;
                 }
                 if (route == 1) hid.Capture(frame, sent, now, usb, bt);
+                AppendTrigger(applied,left[route]);
+                AppendTrigger(applied,right[route]);
             }
 
             const float scale = config.masterIntensity * config.hapticsIntensity;
@@ -213,7 +221,8 @@ struct Trace {
             out << profile << '\t' << name << '\t' << t << '\t' << static_cast<int>(ev.type) << '\t'
                 << sha.Digest(triggers.str()) << '\t' << sha.Digest(pulsesThisTick.str()) << '\t'
                 << sha.Digest(packetsThisTick.str()) << '\t' << sha.Digest(usb) << '\t' << sha.Digest(bt)
-                << '\t' << sha.Digest(pcm.data(), pcm.size() * sizeof(float)) << '\n';
+                << '\t' << sha.Digest(pcm.data(), pcm.size() * sizeof(float))
+                << '\t' << sha.Digest(applied.str()) << '\n';
         }
         Require(audible > before, "Scenario rendered no grip output");
     }
@@ -304,6 +313,26 @@ void CaptureProfile(Trace& trace, const char* profile, ModConfig cfg) {
         if (t == 1840) { s.onSkyline = false; s.isFalling = true; e.type = Event::SkylineDetach; }
         if (t == 2304) { s.isFalling = false; e.type = Event::GroundLanding; e.param1 = 0.86f; }
     });
+    // Compare identical confirmed contacts on both trees. Silence during
+    // missing notifications is covered separately by TestStepSync.
+    for (const float speed : {240.f, 600.f}) {
+        hooks::exploration::Capture walk;
+        int pawn = 0;
+        trace.Run(profile, cfg, speed < 300 ? "walk" : "run", 4400, [&](int t, auto& s, auto& e) {
+            const auto now = s.timestampMs;
+            hooks::detail::PlayerInput pad{};
+            pad.Observe(0, true, now, 0, 0, 0, hooks::PadSource::Bridge);
+            walk.Poll(s, pad, false);
+            s.groundSurface = t < 1200 ? SurfaceMaterial::Wood :
+                              t < 2800 ? SurfaceMaterial::Metal : SurfaceMaterial::Stone;
+            s.isCrouched = t >= 2800 && speed < 300;
+            const hooks::capture::Position pos{speed*t*.001f,0,0};
+            walk.Sample(s,1,&pos);
+            if (t == 144 || t == 736 || t == 1200 || t == 2200 || t == 2992 || t == 3456)
+                walk.PlayerEffect(&pawn,&pawn,now);
+            e = walk.Take(s,hooks::PadSource::Bridge,false,now).event;
+        });
+    }
     trace.Run(profile, cfg, "environment", 1568, [](int t, auto&, auto& e) {
         if (t == 96 || t == 600 || t == 1096) {
             e.type = Event::VanillaRumbleAmbient;

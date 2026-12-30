@@ -29,6 +29,12 @@ namespace {
 HMODULE g_selfModule = nullptr;
 HANDLE g_workerThread = nullptr;
 std::atomic<bool> g_stopRequested{false};
+bool GameInForeground() {
+    DWORD pid = 0;
+    const auto window = GetForegroundWindow();
+    return window && GetWindowThreadProcessId(window,&pid) && pid == GetCurrentProcessId();
+}
+
 struct FileStamp {
     bool valid = false;
     FILETIME writeTime{};
@@ -196,14 +202,15 @@ DWORD RunWorker() {
 
     bsi_ds::FeedbackEngine engine(cfg);
     std::vector<bsi_ds::GameEvent> events;
-    events.reserve(bsi_ds::GameEventQueue::kCapacity + 1);
+    events.reserve(bsi_ds::GameEventQueue::kCapacity + 10);
     bsi_ds::LatencyWindow computeTimes;
     bsi_ds::LatencySummary computeStats{};
     uint32_t filteredEvents = 0;
-    uint32_t playerGeneration = 0;
+    uint32_t playerGeneration = 0, inputEpoch = 0;
 
     uint64_t lastTelemetryMs = 0;
     uint64_t lastStatsLogMs = bsi_ds::FeedbackNowMs();
+    uint64_t lastProofMs = lastStatsLogMs;
 
     bsi_ds::TriggerCommand lastLeftTrig = bsi_ds::TriggerCommand::MakeOff();
     bsi_ds::TriggerCommand lastRightTrig = bsi_ds::TriggerCommand::MakeOff();
@@ -213,7 +220,8 @@ DWORD RunWorker() {
     int32_t lastHapticIntensity = 0;
     uint64_t lastEventTickMs = 0;
     bool pausedByHotDisable = false;
-    uint64_t routeEpoch = 0;
+    uint64_t routeEpoch = 0, commandEpoch = 0;
+    bool wasForeground = false;
     uint64_t lastFullSyncMs = 0;
     uint64_t seenPulseMs = 0;
     bool audioWasActive = false;
@@ -225,12 +233,15 @@ DWORD RunWorker() {
     bsi_ds::scene::Tracker world;
     bsi_ds::scene::Batch sceneBatch;
     uint32_t sceneSignals = 0, sceneOverflow = 0;
-    uint32_t missedValues = 0, missedEvents = 0, missedStops = 0, worldEpoch = 0;
+    uint32_t missedValues = 0, missedEvents = 0, missedStops = 0;
     uint32_t windUpdates = 0, railUpdates = 0, nearEvents = 0;
     using SceneKind = bsi_ds::scene::Kind;
     std::array<unsigned, unsigned(SceneKind::HeadKill)+1> observed{};
+    uint64_t lastStructureMs = 0;
+    uint32_t lastStructureId = 0, docked = 0;
+    unsigned traceBudget = 32;
     float machinePeak = 0, cuePeak = 0, particlePeak = 0;
-    float windPeak = 0, railPeak = 0, impactPeak = 0;
+    float windPeak = 0, railPeak = 0, impactPeak = 0, motionPeak = 0;
     const bool sceneAtStart = cfg.enableSceneHaptics;
     bool captureRequested = false;
     uint32_t menuPulses = 0, steps = 0, syncedSteps = 0, ambientUpdates = 0;
@@ -247,6 +258,108 @@ DWORD RunWorker() {
     bool loggedEnabled = false;
     bool loggedConnected = false;
     bool loggedReady = false;
+
+    uint64_t checkpointMs=lastStatsLogMs;
+    bool freshView=false;
+    bool reportingPlay=false;
+    bsi_ds::audio::RenderReport lastAudio{};
+    auto summary = [&](uint64_t nowMs, const auto& io, bool usbAudioActive, bool useScene, bool closing) {
+        bsi_ds::log::Info("Interval: from=%llu to=%llu final=%d",lastStatsLogMs,nowMs,int(closing));
+        lastStatsLogMs=nowMs;
+        bsi_ds::hooks::LogSamplingCost();
+        const auto st = bsi_ds::hooks::GetStats();
+        bsi_ds::log::Info("Stats: vp=%u fire=%u vigor=%u reload=%u shield=%u melee=%u sky=%u xiGet=%u xiSet=%u suppressed=%u conn=%d usbAudio=%d bridge=%d psIcons=%d",
+                          st.viewPointCalls, st.weaponFireEvents, st.vigorCastEvents,
+                          st.reloadEvents, st.shieldEvents, st.meleeEvents, st.skylineEvents,
+                          st.xinputGetCalls, st.xinputSetCalls, st.vanillaRumbleSuppressed,
+                          io.Connected() ? 1 : 0,
+                          usbAudioActive ? 1 : 0,
+                          st.inputBridgeConnected ? 1 : 0,
+                          st.psButtonIconsActive ? 1 : 0);
+        const auto buffer = audioHaptics->EventToBuffer();
+        if (cfg.enableDiagnosticTrace || cfg.logLevel >= 3) {
+            const auto q=audioHaptics->RenderStats();
+            const auto frames=q.frames-lastAudio.frames;
+            const auto powerL=std::max(0.,q.leftPower-lastAudio.leftPower);
+            const auto powerR=std::max(0.,q.rightPower-lastAudio.rightPower);
+            bsi_ds::log::Info("Render: blocks=%llu silent=%llu empty=%llu frames=%llu "
+                "rmsL=%.6f rmsR=%.6f knee=%llu peak=%.4f period=%u target=%u padding=%u failures=%llu stalls=%llu",
+                q.blocks-lastAudio.blocks,q.silent-lastAudio.silent,q.empty-lastAudio.empty,frames,
+                frames?std::sqrt(powerL/frames):0.,frames?std::sqrt(powerR/frames):0.,
+                q.knee-lastAudio.knee,q.peak,q.period,q.target,q.padding,q.failures,q.stalls);
+            lastAudio=q;
+            for (size_t i=0;i<q.routes.size();++i) {
+                const auto& r=q.routes[i];
+                if (r.total.count)
+                    bsi_ds::log::Info("RouteDelay: type=%s n=%u p95us=%u before=%u render=%u maxUs=%u",
+                                      bsi_ds::audio::routeNames[i],r.total.count,r.total.p95Us,r.before.p95Us,
+                                      r.render.p95Us,r.total.maxUs);
+            }
+            const auto& wave = pipeline.WaveStats();
+            bsi_ds::log::Info("WaveOwnership: gun=%u vigor=%u damage=%u withheld=%u",
+                              wave.gun,wave.vigor,wave.damage,wave.withheld);
+        }
+        if (sceneAtStart) {
+            bsi_ds::log::Info("World: enabled=%d signals=%u overflow=%u wind=%u rail=%u impacts=%u "
+                              "peakWind=%.3f peakRail=%.3f peakImpact=%.3f",
+                              useScene, sceneSignals, sceneOverflow, windUpdates, railUpdates,
+                              nearEvents, windPeak, railPeak, impactPeak);
+            using K = SceneKind;
+            const auto n = [&](K k) { return observed[unsigned(k)]; };
+            bsi_ds::log::Info("Encounters: rainSamples=%u loopSamples=%u lift=%u airship=%u door=%u "
+                              "collapse=%u blast=%u rumble=%u lightning=%u bell=%u catch=%u tear=%u "
+                              "pin=%u unlock=%u broken=%u hit=%u head=%u kill=%u headKill=%u "
+                              "particlePeak=%.3f machinePeak=%.3f cuePeak=%.3f",
+                              n(K::Rain), n(K::NativeLoop), n(K::Lift)+n(K::LiftStart), n(K::Engine)+n(K::Deck),
+                              n(K::DoorOpen)+n(K::DoorClose), n(K::Collapse), n(K::Explosion), n(K::Rumble),
+                              n(K::Lightning), n(K::Bell), n(K::Catch), n(K::Tear), n(K::Pin), n(K::Unlock),
+                              n(K::BrokenPick), n(K::Hit), n(K::Head), n(K::Kill), n(K::HeadKill),
+                              particlePeak, machinePeak, cuePeak);
+            bsi_ds::log::Info("Structures: depart=%u move=%u approach=%u bridge=%u teeth=%u "
+                              "prepare=%u latch=%u docked=%u seat=%u transit=%u hoist=%u pressure=%u "
+                              "arrival=%u start=%u gate=%u lever=%u launch=%u slam=%u shatter=%u surge=%u",
+                              n(K::Depart), n(K::Move), n(K::Approach), n(K::Bridge), n(K::Teeth),
+                              n(K::DockPrep), n(K::Latch), docked, n(K::BridgeSeat), n(K::Transit),
+                              n(K::Hoist), n(K::Pressure), n(K::Arrival), n(K::MotorStart), n(K::GateDrive),
+                              n(K::Lever), n(K::Launch), n(K::Slam), n(K::Shatter), n(K::Surge));
+            docked = 0;
+            traceBudget = 32;
+            observed = {};
+            if (world.Evictions())
+                bsi_ds::log::Info("SceneLocations: cumulativeEvictions=%u",world.Evictions());
+            if (cfg.enableDiagnosticTrace || cfg.logLevel >= 3) {
+                const auto& w = world.Stats();
+                bsi_ds::log::Info("SceneEvidence: localBlast=%u mergedBlast=%u particle=%u nativeSamples=%u "
+                    "weather=%u rain=%u preReset=%u late=%u railTimeout=%u railCancelled=%u",
+                    w.localBlast,w.mergedBlast,w.particle,w.nativeSegments,w.weather,w.rain,w.preReset,w.late,
+                    w.earlyExpired,w.earlyCancelled);
+                const auto& results = world.Results();
+                bsi_ds::log::Info("SceneMotion: railPhysical=%u paired=%u traverse=%u rejectedEmitter=%u "
+                                  "aux=%u peakMotion=%.3f support=%u spatial=%u fallback=%u acquired=%u "
+                                  "obscured=%u outside=%u accepted=%u promoted=%u duplicate=%u clock=%u",
+                                  w.physical,w.cruise,w.railStarts,w.railRemote,w.auxiliary,motionPeak,
+                                  w.platform,w.spatial,w.fallback,w.acquired,w.obscured,w.outside,
+                                  results.accepted,results.promoted,results.duplicate,results.clock);
+                bsi_ds::log::Info("SceneLifetime: resets=%u cuts=%u rejectedWorld=%u expired=%u retired=%u "
+                                  "unpairedRail=%u located=%u missing=%u stopRecovery=%u",
+                                  w.resets,w.cuts,w.otherWorld,w.expired,w.retired,w.unpaired,
+                                  w.located,w.missing,w.lostStops);
+            }
+            if (missedValues || missedEvents || missedStops)
+                bsi_ds::log::Info("SceneDrops: values=%u events=%u stops=%u",
+                                  missedValues, missedEvents, missedStops);
+            missedValues = missedEvents = missedStops = 0;
+            machinePeak = cuePeak = particlePeak = 0;
+            sceneSignals = sceneOverflow = windUpdates = railUpdates = nearEvents = 0;
+            windPeak = railPeak = impactPeak = motionPeak = 0;
+        }
+        bsi_ds::log::Info("Feedback: dropped=%u coalesced=%u filtered=%u expired=%u; p95_us (samples): "
+                          "tick=%u(%u) queueToAck=%u(%u) write=%u(%u) eventToAck=%u(%u) eventToBuffer=%u(%u)",
+                          st.droppedEvents, st.coalescedEvents, filteredEvents, io.expiredPulses,
+                          computeStats.p95Us, computeStats.count, io.queueToAck.p95Us, io.queueToAck.count,
+                          io.backendWrite.p95Us, io.backendWrite.count, io.eventToAck.p95Us, io.eventToAck.count,
+                          buffer.p95Us, buffer.count);
+    };
 
     while (!g_stopRequested.load(std::memory_order_relaxed)) {
         uint64_t nowMs = bsi_ds::FeedbackNowMs();
@@ -266,9 +379,10 @@ DWORD RunWorker() {
                         bsi_ds::log::Info("Scene observations need a game restart to activate.");
                     ++configReloadCount;
                     bsi_ds::log::SetLevel(cfg.logLevel);
-                    bsi_ds::hooks::SetRuntimeFlags(cfg, false);
+                    bsi_ds::hooks::SetRuntimeFlags(cfg, false, false, false, GameInForeground());
                     transport.UpdateConfig(cfg);
                     engine.UpdateConfig(cfg);
+                    pipeline.Reset();
 
                     if (!cfg.enabled) {
                         if (!pausedByHotDisable) {
@@ -318,24 +432,40 @@ DWORD RunWorker() {
         nowMs = bsi_ds::FeedbackNowMs();
         bsi_ds::GameStateSnapshot snap{};
         bool menuActive = false;
-        const auto source = bsi_ds::hooks::ConsumeStateAndEvents(snap, events, nowMs, &menuActive);
+        uint64_t nextInteraction = 0;
+        bsi_ds::scene::View camera{};
+        // New-world events become visible only with their matching snapshot.
+        const bool useScene = sceneAtStart && bsi_ds::hooks::DrainScene(sceneBatch) &&
+                              cfg.enableSceneHaptics;
+        const auto source = bsi_ds::hooks::ConsumeStateAndEvents(snap, events, nowMs, &menuActive, &camera, &nextInteraction);
+        const bool foreground = GameInForeground();
+        const bool focusChanged = wasForeground != foreground;
+        wasForeground = foreground;
         const bool assigned = bsi_ds::hooks::detail::OwnsInput(source, cfg.nativeSlotIsDualSense);
-        const bool outputAllowed = cfg.enabled && assigned;
+        const bool outputAllowed = cfg.enabled && assigned && foreground;
         const bool changedPlayer = snap.playerGeneration != playerGeneration;
         playerGeneration = snap.playerGeneration;
-        const bool routeChanged = routeEpoch != io.epoch;
-        if (newDevice || changedPlayer || (hadInput && !outputAllowed)) {
+        const bool changedInput = inputEpoch != snap.inputEpoch;
+        const bool routeChanged = routeEpoch != io.route || changedInput;
+        inputEpoch = snap.inputEpoch;
+        const bool fenced = commandEpoch != io.epoch;
+        commandEpoch = io.epoch;
+        if (routeChanged || focusChanged || newDevice) {
+            events.clear();
+            engine.ResetState();
+        }
+        if (routeChanged || focusChanged || newDevice || changedPlayer || (hadInput && !outputAllowed)) {
             audioHaptics->SilenceAll();
             pipeline.Reset();
             seenPulseMs = 0;
             lastHapticIntensity = lastHapticFreqHz = 0;
         }
-        if (hadInput && !outputAllowed) {
+        if (hadInput && (!outputAllowed || changedInput)) {
             if (cfg.enabled) transport.Reset();
             engine.ResetState();
         }
         hadInput = outputAllowed;
-        routeEpoch = io.epoch;
+        routeEpoch = io.route;
 
         const auto mode = bsi_ds::immersion::ChooseMode(snap, source, outputAllowed, menuActive, nowMs);
         bool usbAudioActive = cfg.enabled && cfg.enableHaptics && audioHaptics->IsActive();
@@ -349,9 +479,6 @@ DWORD RunWorker() {
             captureRequested = wantCapture;
         }
         const auto levels = captureRequested ? gameAudio.Read() : bsi_ds::GameAudioLevels{};
-        bsi_ds::scene::View camera{};
-        const bool useScene = sceneAtStart && bsi_ds::hooks::DrainScene(sceneBatch, camera) &&
-                              cfg.enableSceneHaptics;
         if (sceneAtStart) {
             sceneSignals += static_cast<uint32_t>(sceneBatch.count + sceneBatch.valueCount);
             missedValues += sceneBatch.missedValues;
@@ -372,14 +499,28 @@ DWORD RunWorker() {
                 else if (kind >= Kind::Throttle) ++railUpdates;
                 else if (kind >= Kind::WindIntensity) ++windUpdates;
             }
-            const float gain = useScene && outputAllowed && usbAudioActive ?
+            const bool sceneEndpoint = usbAudioActive && (audioHaptics->IsPhysicalUsbEndpoint() || io.Connected());
+            const float gain = useScene && outputAllowed && sceneEndpoint ?
                 cfg.hapticsIntensity * cfg.masterIntensity * (cfg.sceneHapticsGain * .01f) : 0.f;
-            const bool changedWorld = worldEpoch && worldEpoch != snap.worldEpoch;
-            worldEpoch = snap.worldEpoch;
             snap.scene = world.Update(sceneBatch, camera, snap, mode, bsi_ds::FeedbackNowMs(), gain,
-                                      routeChanged || changedWorld || newDevice);
+                                      routeChanged || focusChanged || newDevice,&events);
+            if (sceneBatch.count) {
+                const auto cue = world.StructureCue();
+                if (cue.ms && (cue.ms != lastStructureMs || cue.source != lastStructureId)) {
+                    lastStructureMs = cue.ms;
+                    lastStructureId = cue.source;
+                    const bool locked = cue.kind == Kind::Docked;
+                    if (locked) ++docked;
+                    if (traceBudget && (cfg.enableDiagnosticTrace || cfg.logLevel >= 3)) {
+                        --traceBudget;
+                        bsi_ds::log::Info("Structure: id=%u docked=%d durationMs=%u spatialGain=%.2f located=%d pan=%.2f",
+                            cue.source, locked, bsi_ds::scene::Texture(cue.kind).length, cue.x, int(cue.located), cue.y);
+                    }
+                }
+            }
             windPeak = std::max({windPeak, snap.scene.windLeft, snap.scene.windRight});
             railPeak = std::max(railPeak, snap.scene.rail);
+            motionPeak = std::max(motionPeak,snap.scene.railMotion);
             impactPeak = std::max({impactPeak, snap.scene.impactLeft, snap.scene.impactRight});
             machinePeak = std::max(machinePeak, snap.scene.machine);
             cuePeak = std::max({cuePeak, snap.scene.cueLeft, snap.scene.cueRight});
@@ -389,9 +530,9 @@ DWORD RunWorker() {
         }
         // The opt-in world path never infers precipitation from a map name.
         const float legacyRain = openingRain.Update(snap, mode, nowMs);
-        const float opening = useScene ? snap.scene.rain * (cfg.sceneHapticsGain * .01f) : legacyRain;
+        const float opening = cfg.enableSceneHaptics ? snap.scene.rain * (cfg.sceneHapticsGain * .01f) : legacyRain;
         filteredEvents += pipeline.Prepare(events, cfg, mode, nowMs, opening,
-                                           levels.lowLeft, levels.lowRight, levels.rain);
+                                           levels.lowLeft, levels.lowRight, levels.rain, &snap);
         const auto& env = pipeline.Levels();
         const auto& audioEvents = pipeline.AudioEvents();
         int displayedRank = 1;
@@ -407,7 +548,12 @@ DWORD RunWorker() {
         const bool sceneAudio = mode == Mode::Scripted && usbAudioActive;
         if (usbAudioActive && mode != Mode::Silent) {
             for (const auto& e : audioEvents) {
-                if (bsi_ds::IsNavigation(e.type)) ++menuPulses;
+                if (bsi_ds::IsNavigation(e.type)) {
+                    ++menuPulses;
+                    if (cfg.enableDiagnosticTrace || cfg.logLevel >= 3)
+                        bsi_ds::log::Info("MenuSubmit: ms=%llu world=%u action=%u type=%u resume=%d",
+                                          e.timestampMs,snap.worldEpoch,e.action,unsigned(e.type),int(e.intParam==1));
+                }
                 if (e.type == bsi_ds::GameEventType::MenuNavigate && e.param2 == 1) ++stickChanges;
                 if (e.type == bsi_ds::GameEventType::Interaction &&
                     e.intParam >= 0 && e.intParam < static_cast<int>(bsi_ds::InteractionKind::Count)) {
@@ -431,10 +577,11 @@ DWORD RunWorker() {
         if (usbAudioActive) effectiveCaps.supportsHdHaptics = true;
         const bool audioChanged = audioWasActive != usbAudioActive;
         audioWasActive = usbAudioActive;
-        if (routeChanged) engine.OutputChanged();
+        if (fenced) engine.OutputChanged();
+        if (outputAllowed && !suspended) transport.RenewControl(io.epoch,nowMs);
         if (outputAllowed) {
             // Independent of changing lightbar deltas. A new route gets all persistent channels.
-            const bool fullSync = routeChanged || audioChanged || configForceSync ||
+            const bool fullSync = fenced || audioChanged || configForceSync ||
                                   (!suspended && nowMs - lastFullSyncMs >= 4500);
             bsi_ds::ControllerOutputFrame frame{};
             const auto tickStart = std::chrono::steady_clock::now();
@@ -453,7 +600,8 @@ DWORD RunWorker() {
         const bool outputReady = io.confirmed && io.Connected() && io.Responsive(nowMs);
         const bool audioOwnsPad = usbAudioActive && (audioHaptics->IsPhysicalUsbEndpoint() || io.Connected());
         bsi_ds::hooks::SetRuntimeFlags(cfg, outputAllowed && (outputReady || audioOwnsPad),
-                                        sceneAudio && audioOwnsPad, outputAllowed && audioOwnsPad);
+                                        sceneAudio && audioOwnsPad, outputAllowed && audioOwnsPad, foreground,
+                                        routeChanged || newDevice || focusChanged);
         if (!outputAllowed || !outputReady || suspended) {
             lastLeftTrig = bsi_ds::TriggerCommand::MakeOff();
             lastRightTrig = bsi_ds::TriggerCommand::MakeOff();
@@ -647,62 +795,49 @@ DWORD RunWorker() {
             lastStateLog = nowMs;
         }
 
-        // Periodic lightweight heartbeat summary (every 30s)
-        if (nowMs - lastStatsLogMs >= 30000) {
-            lastStatsLogMs = nowMs;
-            bsi_ds::hooks::LogSamplingCost();
-            const auto st = bsi_ds::hooks::GetStats();
-            bsi_ds::log::Info("Stats: vp=%u fire=%u vigor=%u reload=%u shield=%u melee=%u sky=%u xiGet=%u xiSet=%u suppressed=%u conn=%d usbAudio=%d bridge=%d psIcons=%d",
-                              st.viewPointCalls, st.weaponFireEvents, st.vigorCastEvents,
-                              st.reloadEvents, st.shieldEvents, st.meleeEvents, st.skylineEvents,
-                              st.xinputGetCalls, st.xinputSetCalls, st.vanillaRumbleSuppressed,
-                              io.Connected() ? 1 : 0,
-                              usbAudioActive ? 1 : 0,
-                              st.inputBridgeConnected ? 1 : 0,
-                              st.psButtonIconsActive ? 1 : 0);
-            const auto buffer = audioHaptics->EventToBuffer();
-            if (sceneAtStart) {
-                bsi_ds::log::Info("World: enabled=%d signals=%u overflow=%u wind=%u rail=%u impacts=%u "
-                                  "peakWind=%.3f peakRail=%.3f peakImpact=%.3f",
-                                  useScene, sceneSignals, sceneOverflow, windUpdates, railUpdates,
-                                  nearEvents, windPeak, railPeak, impactPeak);
-                using K = SceneKind;
-                const auto n = [&](K k) { return observed[unsigned(k)]; };
-                bsi_ds::log::Info("Encounters: rainSamples=%u loopSamples=%u lift=%u airship=%u door=%u "
-                                  "collapse=%u blast=%u rumble=%u lightning=%u bell=%u catch=%u tear=%u "
-                                  "pin=%u unlock=%u broken=%u hit=%u head=%u kill=%u headKill=%u "
-                                  "particlePeak=%.3f machinePeak=%.3f cuePeak=%.3f",
-                                  n(K::Rain), n(K::NativeLoop), n(K::Lift)+n(K::LiftStart), n(K::Engine)+n(K::Deck),
-                                  n(K::DoorOpen)+n(K::DoorClose), n(K::Collapse), n(K::Explosion), n(K::Rumble),
-                                  n(K::Lightning), n(K::Bell), n(K::Catch), n(K::Tear), n(K::Pin), n(K::Unlock),
-                                  n(K::BrokenPick), n(K::Hit), n(K::Head), n(K::Kill), n(K::HeadKill),
-                                  particlePeak, machinePeak, cuePeak);
-                observed = {};
-                if (missedValues || missedEvents || missedStops)
-                    bsi_ds::log::Info("SceneDrops: values=%u events=%u stops=%u",
-                                      missedValues, missedEvents, missedStops);
-                missedValues = missedEvents = missedStops = 0;
-                machinePeak = cuePeak = particlePeak = 0;
-                sceneSignals = sceneOverflow = windUpdates = railUpdates = nearEvents = 0;
-                windPeak = railPeak = impactPeak = 0;
-            }
-            bsi_ds::log::Info("Feedback: dropped=%u coalesced=%u filtered=%u expired=%u; p95_us (samples): "
-                              "tick=%u(%u) queueToAck=%u(%u) write=%u(%u) eventToAck=%u(%u) eventToBuffer=%u(%u)",
-                              st.droppedEvents, st.coalescedEvents, filteredEvents, io.expiredPulses,
-                              computeStats.p95Us, computeStats.count, io.queueToAck.p95Us, io.queueToAck.count,
-                              io.backendWrite.p95Us, io.backendWrite.count, io.eventToAck.p95Us, io.eventToAck.count,
-                              buffer.p95Us, buffer.count);
+        if (nowMs - lastProofMs >= 250) {
+            lastProofMs = nowMs;
+            bsi_ds::hooks::DrainProof(cfg.enableDiagnosticTrace || cfg.logLevel >= 3);
+        }
+        // Normal process termination may never call the cooperative
+        // shutdown export. Keep a separate, non-resetting tail checkpoint.
+        const bool trace = cfg.enableDiagnosticTrace || cfg.logLevel>=3;
+        const bool lostView=freshView && !snap.timestampMs;
+        freshView=snap.timestampMs!=0;
+        const bool suspendedEdge=reportingPlay && suspended;
+        reportingPlay=!suspended;
+        if (nowMs-lastStatsLogMs>=30000 ||
+            (trace && lostView && nowMs-lastStatsLogMs>=1000)) {
+            summary(nowMs,io,usbAudioActive,useScene,false);
+            checkpointMs=nowMs;
+        } else if (trace && (nowMs-checkpointMs>=1000 || suspendedEdge || lostView)) {
+            checkpointMs=nowMs;
+            const auto& w=world.Stats();
+            bsi_ds::log::Info("Tail: from=%llu to=%llu signals=%u overflow=%u rail=%u "
+                              "peaks=%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f "
+                              "localBlast=%u mergedBlast=%u particle=%u skySamples=%u "
+                              "hit=%u head=%u kill=%u door=%u queuedLoss=%u",
+                              lastStatsLogMs,nowMs,sceneSignals,sceneOverflow,railUpdates,
+                              windPeak,railPeak,motionPeak,impactPeak,particlePeak,machinePeak,cuePeak,
+                              w.localBlast,w.mergedBlast,w.particle,w.physical,
+                              observed[unsigned(SceneKind::Hit)],observed[unsigned(SceneKind::Head)],
+                              observed[unsigned(SceneKind::Kill)]+observed[unsigned(SceneKind::HeadKill)],
+                              observed[unsigned(SceneKind::DoorOpen)]+observed[unsigned(SceneKind::DoorClose)],
+                              missedValues+missedEvents+missedStops);
         }
 
         // Events wake immediately. Timeouts maintain continuous effects, hot
         // reload and telemetry even when the game stops delivering callbacks.
-        bsi_ds::hooks::WaitForFeedback(outputAllowed ? 8 : 40);
+        bsi_ds::hooks::WaitForFeedback(outputAllowed ? pipeline.WaitMs(bsi_ds::FeedbackNowMs(),nextInteraction) : 40);
     }
 
+    summary(bsi_ds::FeedbackNowMs(),transport.Snapshot(),audioHaptics->IsActive(),
+            sceneAtStart && cfg.enableSceneHaptics,true);
     bsi_ds::log::Info("Worker stopping: resetting DualSense to user profile...");
     telemetry.Close();
     gameAudio.Stop();
     bsi_ds::hooks::Uninstall();
+    bsi_ds::hooks::DrainProof(cfg.enableDiagnosticTrace || cfg.logLevel >= 3);
     audioHaptics->SilenceAll();
     audioHaptics->Stop();
     transport.Shutdown();

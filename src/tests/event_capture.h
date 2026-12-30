@@ -158,6 +158,8 @@ void TestEventCapture() {
     swing.confirmed = true;
     CHECK(swing.Result(true) == GameEventType::MeleeHit);
     CHECK(!swing.Miss(&alternate));
+    CHECK(!swing.Miss(&gun) && swing.Result(true) == GameEventType::MeleeHit);
+    swing = {&gun};
     CHECK(swing.Miss(&gun) && !swing.Miss(&gun));
     CHECK(swing.Result(true) == GameEventType::MeleeMiss);
     capture::Retry retry{};
@@ -179,8 +181,7 @@ void TestEventCapture() {
     CHECK(sample(130, 2, 20).type == GameEventType::SkylineDetach);
     CHECK(sample(389, 1, 30).type == GameEventType::None);
     CHECK(sample(400, 2, 35).type == GameEventType::None);
-    const auto landing = sample(660, 1, 45);
-    CHECK(landing.type == GameEventType::GroundLanding && landing.param1 == .18f);
+    CHECK(sample(660, 1, 45).type == GameEventType::None); // No callback at the old time threshold.
     CHECK(sample(670, 0x11, 90000).type == GameEventType::None);
     CHECK(snap.horizontalSpeedUu == 0.0f);
     CHECK(movement.Update(snap, 1, nullptr, .01f).type == GameEventType::None);
@@ -188,4 +189,61 @@ void TestEventCapture() {
     CHECK(sample(690, 2, 10).type == GameEventType::SkylineDetach);
     movement = {}; // gap, pause, load or new pawn
     CHECK(sample(2010, 1, 10).type == GameEventType::None);
+
+    // A descent, however fast or long, must not manufacture a landing.
+    auto descend = [&](uint64_t at, uint8_t physics, float dz) {
+        pos.z += dz;
+        CHECK(sample(at, physics, 10).type == GameEventType::None);
+    };
+    for (unsigned i = 1; i <= 100; ++i) descend(2010 + 10*i, 2, -15.f);
+    descend(3020, 1, -3.f);
+    for (unsigned kind : {0u,1u,3u,4u,5u,6u,7u,8u,9u,11u,258u})
+        CHECK(movement.LandingEffect(kind,3021).type == GameEventType::None);
+    const auto fast = movement.LandingEffect(2,3022);
+    CHECK(fast.type == GameEventType::GroundLanding && fast.timestampMs == 3022);
+    CHECK(fast.param1 == 1.f && fast.param2 == 1500.f);
+    CHECK(movement.LandingEffect(10,3023).type == GameEventType::None);
+    CHECK(movement.Update(snap, 1, nullptr, .01f).type == GameEventType::None);
+    CHECK(movement.LandingEffect(2,3030).type == GameEventType::None);
+
+    // Callback on either side of the ground sample. Short and long falls
+    // with the same peak must produce the same impact, including crouch.
+    auto fall = [&](unsigned frames, float dz, bool early, unsigned kind) {
+        movement = {};
+        pos = {};
+        descend(4000, 1, 0);
+        for (unsigned i = 1; i <= frames; ++i) descend(4000 + 10*i, 2, dz);
+        const auto ground = 4010 + 10*frames;
+        const auto at = early ? ground-1 : ground+15;
+        if (!early) descend(ground, 1, 0);
+        const auto contact = movement.LandingEffect(kind, at);
+        CHECK(contact.type == GameEventType::GroundLanding && contact.timestampMs == at);
+        if (early) descend(ground, 1, 0);
+        CHECK(movement.LandingEffect(kind,ground+30).type == GameEventType::None);
+        return contact;
+    };
+    const auto brief = fall(2,-8.f,true,10);
+    const auto longFall = fall(120,-8.f,false,2);
+    const auto soft = fall(120,-2.f,false,10);
+    CHECK(brief.param2 == 800.f && brief.param1 == longFall.param1);
+    CHECK(std::fabs(brief.param1 - 520.f/1100.f) < .0001f);
+    CHECK(soft.param1 == .18f && soft.param1 < brief.param1 && brief.param1 < fast.param1);
+
+    movement = {};
+    descend(6000, 1, 0);
+    descend(6010, 4, -2.f);
+    descend(6020, 1, -10.f); // Last interval contains the fastest descent.
+    CHECK(movement.LandingEffect(10,6060).param2 == 1000.f);
+    descend(6200, 2, -15.f);
+    descend(6210, 1, 0);
+    descend(6350, 1, 0);
+    const auto stale = movement.LandingEffect(2,6351);
+    CHECK(stale.type == GameEventType::GroundLanding && stale.param2 == 0 && stale.param1 == .18f);
+    descend(6500, 2, -15.f);
+    descend(6510, 1, -9000.f); // Position discontinuity invalidates the peak.
+    CHECK(movement.LandingEffect(2,6511).param2 == 0);
+    descend(6700, 2, -15.f);
+    movement = {};
+    const auto freshPawn = movement.LandingEffect(10,6710);
+    CHECK(freshPawn.type == GameEventType::GroundLanding && freshPawn.param1 == .18f);
 }

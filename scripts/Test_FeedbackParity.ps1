@@ -7,11 +7,15 @@
 .PARAMETER AllowAmbientPcmChange
     Accept only PCM deltas in the environment scene when deliberately revising ambient synthesis.
     Always verify trigger, event, DSX, USB and Bluetooth columns for every tick.
+.PARAMETER ReportChanges
+    For intentional tuning: compare event identity and report per-scenario
+    output differences in changes.csv. This mode never certifies parity.
 #>
 [CmdletBinding()]
-param([string]$ReferenceRoot, [switch]$AllowAmbientPcmChange)
+param([string]$ReferenceRoot, [switch]$AllowAmbientPcmChange, [switch]$ReportChanges)
 
 $ErrorActionPreference = 'Stop'
+if ($ReportChanges -and $AllowAmbientPcmChange) { throw 'Select only one comparison mode.' }
 $root = Split-Path -Parent $PSScriptRoot
 if (!$ReferenceRoot) { $ReferenceRoot = Join-Path $root 'backups\feedback-reference' }
 if (!(Test-Path -LiteralPath (Join-Path $ReferenceRoot 'src\common\feedback_engine.cpp') -PathType Leaf)) {
@@ -92,6 +96,9 @@ function Invoke-BsiTrace([string]$Tree, [string]$Name) {
 }
 
 function Compare-BsiTrace([string]$Reference, [string]$Current) {
+    $reports = @{}
+    $report = Join-Path $work 'changes.csv'
+    if ($ReportChanges) { [IO.File]::WriteAllText($report,'') }
     $expected = (Get-FileHash -LiteralPath $Reference -Algorithm SHA256).Hash
     $actual = (Get-FileHash -LiteralPath $Current -Algorithm SHA256).Hash
     Write-Host "[parity] Reference SHA256 $expected"
@@ -113,6 +120,24 @@ function Compare-BsiTrace([string]$Reference, [string]$Current) {
             if ($left -ceq $right) { continue }
             $x = $left.Split([char]9)
             $y = $right.Split([char]9)
+            if ($x.Count -ne $columns.Count -or $y.Count -ne $columns.Count) { throw 'Invalid trace row.' }
+            if ($ReportChanges) {
+                for ($i=0; $i -lt 4; ++$i) {
+                    if ($x[$i] -cne $y[$i]) { throw "Input trace changed at $($x[1]) / $($x[2])" }
+                }
+                $key = $x[0] + '/' + $x[1]
+                if (!$reports.ContainsKey($key)) {
+                    $item = [ordered]@{profile=$x[0];scenario=$x[1];changedTicks=0}
+                    foreach ($column in $columns[4..($columns.Count-1)]) { $item[$column] = 0 }
+                    $reports[$key] = $item
+                }
+                $row = $reports[$key]
+                ++$row.changedTicks
+                for ($i=4; $i -lt $columns.Count; ++$i) {
+                    if ($x[$i] -cne $y[$i]) { $row[$columns[$i]] += 1 }
+                }
+                continue
+            }
             $differences = for ($i = 0; $i -lt $columns.Count; ++$i) {
                 if ($x[$i] -cne $y[$i]) { $columns[$i] }
             }
@@ -123,6 +148,14 @@ function Compare-BsiTrace([string]$Reference, [string]$Current) {
                 continue
             }
             throw "Feedback difference in $($x[0]) / $($x[1]) at $($x[2]) ms ($($differences -join ', ')). See $work."
+        }
+        if ($a.EndOfStream -and $b.EndOfStream -and $ReportChanges -and $reports.Count) {
+            $options = @{}
+            if ($PSVersionTable.PSVersion.Major -lt 6) { $options.NoTypeInformation = $true }
+            $reports.Values | ForEach-Object { [pscustomobject]$_ } | Sort-Object profile,scenario |
+                Export-Csv -LiteralPath $report -Encoding UTF8 @options
+            Write-Host "[REPORT] $($reports.Count) scenarios changed. Inspect $report. No parity claim."
+            return
         }
         if ($a.EndOfStream -and $b.EndOfStream -and $changedAmbient -gt 0) {
             Write-Host "[PASS] Only the environment PCM changed ($changedAmbient ticks). All trigger, pulse, protocol and non-environment PCM columns match."

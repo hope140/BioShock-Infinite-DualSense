@@ -74,7 +74,7 @@ void TestEventPipeline() {
     batch = {ambient, {VigorChargeStart, 1000}};
     CHECK(NormalizeEventBatch(batch) == 0 && batch.size() == 2);
     batch = {{MeleeSwing, 1000}, {MeleeMiss, 1000}, {MeleeHit, 1000}, ambient};
-    CHECK(NormalizeEventBatch(batch) == 3 && batch.size() == 1 && batch.front().type == MeleeMiss);
+    CHECK(NormalizeEventBatch(batch) == 3 && batch.size() == 1 && batch.front().type == MeleeHit);
 
     // Both preview and game keep motion on the PCM path. A real stop must
     // survive combat, and the background should recover after 180 ms.
@@ -128,6 +128,9 @@ void TestEventPipeline() {
     CHECK(frame.stopHaptics && !frame.hasHapticPulse);
     environment.Tick(state, {{AmbientStop, 1011}}, 1011, false, MakeBtCaps(), frame);
     CHECK(!frame.stopHaptics);
+    environment.Tick(state, {ambient}, 1100, false, MakeBtCaps(), frame);
+    CHECK(!frame.hasHapticPulse); // stale report cannot revive the motor
+    ambient.timestampMs = 1100;
     environment.Tick(state, {ambient}, 1100, false, MakeBtCaps(), frame);
     CHECK(frame.hasHapticPulse);
     environment.Tick(state, {{ShieldBreak, 1130}}, 1130, false, MakeBtCaps(), frame);

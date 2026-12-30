@@ -4,6 +4,7 @@
 #include "common/game_state.h"
 #include "transport/controller_backend.h"
 
+#include <cmath>
 #include <vector>
 
 namespace bsi_ds {
@@ -65,10 +66,13 @@ private:
     int sentAudioGain_ = 0;
 
     uint64_t lastWeaponShotMs_ = 0;
+    uint64_t automaticSince_ = 0;
     float autoShotIntervalMs_ = 0.0f;
     bool sawTriggerHeldSinceShot_ = false;
     uint64_t recoilKickUntilMs_ = 0;
     uint64_t vigorCastKickUntilMs_ = 0;
+    uint32_t castingGeneration_ = 0;
+    VigorCategory castingVigor_ = VigorCategory::None;
     uint64_t lastGameHapticMs_ = 0;
     uint64_t ambientDedupUntilMs_ = 0;
     uint64_t lastHapticSentMs_ = 0;
@@ -79,6 +83,23 @@ private:
     uint64_t shieldBreakFlashUntilMs_ = 0;
     uint64_t damageFlashUntilMs_ = 0;
     uint64_t lastLightbarSentMs_ = 0;
+    // Single-pulse backends cannot resolve the individual carrier textures.
+    // Remember actual changes rather than continuously renewing motor pulses.
+    struct Motion {
+        uint64_t since = 0, last = 0;
+        float level = 0, secondary = 0;
+        uint32_t owner = 0;
+        bool Observe(uint64_t now, uint32_t id, float a, float b, float threshold) {
+            const bool initial = !last || owner != id || now < last || now-last > 260;
+            last = now;
+            if (!initial && std::abs(level-a) < threshold && std::abs(secondary-b) < threshold) return false;
+            since = now;
+            owner = id;
+            level = a;
+            secondary = b;
+            return true;
+        }
+    } motion_, motor_;
     uint64_t lastContinuousHapticMs_ = 0;
     uint64_t lastHeartbeatMs_ = 0;
 };

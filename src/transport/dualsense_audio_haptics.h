@@ -142,6 +142,9 @@ private:
     audio::ImmersiveSynth immersive_;
 
     std::array<HapticSynthVoice, kMaxVoices> voices_{};
+    static_assert(kMaxVoices <= 32);
+    uint32_t activeVoices_ = 0;
+    size_t delayDrain_ = 0;
     std::array<SpeakerAccentVoice, kMaxSpeakerVoices> speakerVoices_{};
     uint32_t rngState_ = 0x13579BDFu;
 
@@ -159,8 +162,9 @@ private:
     float contEnvL_ = 0.0f;
     float contEnvR_ = 0.0f;
 
-    // Three-second RMS tracker for rail and held vigor textures
-    float contRmsSq_ = 0.0f;
+    // Audio-thread-only sliding power windows. No heap or locks in Render4Ch.
+    audio::Sustain leftBed_, rightBed_;
+    audio::Detail speedChange_, brakeChange_, loadChange_, chargeChange_;
 
     // 20 Hz DC blocker states (applied strictly to tactile buses)
     float dcPrevInL_ = 0.0f, dcPrevOutL_ = 0.0f;
@@ -174,12 +178,16 @@ private:
     float bridgeRemaining_ = 0.0f;
 
     // Continuous Sky-Line & Vigor-hold phase/filter state
+    float controlLease_ = 0;
     bool skylineActive_ = false;
     float skylineSpeedNorm_ = 0.0f;
     float skylineBrakeNorm_ = 0.0f;
+    float railTurn_ = 0, railSlope_ = 0, railElectric_ = 0, railPan_ = 0;
     float skylinePhase1_ = 0.0f;
     float skylinePhase2_ = 0.0f;
     float skylineClickTimer_ = 0.0f;
+    float skylineDistance_ = 0, travelSpeed_ = 0;
+    unsigned jointIndex_ = 0;
     float skylineGain_ = 0.0f;
     float skylineEnvGain_ = 0.0f;
 
@@ -192,6 +200,7 @@ private:
     float vigorEnvGain_ = 0.0f;
 
     uint64_t lastHeartbeatMs_ = 0;
+    uint64_t lowHealthSince_ = 0;
     uint64_t lastGameEventMs_ = 0;
     WeaponCategory lastSubmittedWeapon_ = WeaponCategory::None;
     uint32_t lastWeaponGeneration_ = 0;
@@ -233,13 +242,16 @@ public:
             const auto i = static_cast<size_t>(e.type);
             if (i >= gains_.size()) continue;
             gains_[i] = EventIntensity(e.type, cfg);
-            events_.Push(e);
+            auto event=e;
+            event.submitMs=now;
+            events_.Push(event);
         }
         if (!cfg.translateAmbientRumble || cfg.ambientHapticsGain <= 0 || scale_ <= 0)
             events_.Push({GameEventType::AmbientStop});
     }
 
-    void Apply(DualSenseHapticSynth& synth, std::vector<GameEvent>& scratch) {
+    void Apply(DualSenseHapticSynth& synth, std::vector<GameEvent>& scratch, uint64_t renderMs = 0,
+               AudioBatchLatency::Batch* admitted = nullptr) {
         if (reset_) {
             if (fade_) synth.BeginSoftSilence();
             else synth.Reset();
@@ -248,13 +260,23 @@ public:
         if (!update_) return;
         update_ = false;
         synth.SetSpeakerOptions(speaker_, speakerGain_);
-        synth.UpdateContinuous(state_, scale_, timeMs_);
         events_.Drain(scratch);
+        const auto now = renderMs ? renderMs : timeMs_;
+        if (now > timeMs_ && now - timeMs_ > 120) {
+            synth.BeginSoftSilence();
+            return;
+        }
+        std::erase_if(scratch,[&](const GameEvent& e) { return !LiveEvent(e,state_,now); });
+        // Multiple worker batches may have been merged into this block.
+        NormalizeEventBatchForAudio(scratch);
+        synth.UpdateContinuous(state_, scale_, timeMs_);
         for (const auto& e : scratch) {
             if (state_.scene.ownsRumble && e.type == GameEventType::VanillaRumbleAmbient) continue;
             if (state_.scene.caughtItem && e.type == GameEventType::Interaction &&
                 e.intParam >= int(InteractionKind::Pickup) && e.intParam <= int(InteractionKind::Ammo)) continue;
-            synth.TriggerEvent(e, gains_[static_cast<size_t>(e.type)]);
+            const float intensity=gains_[static_cast<size_t>(e.type)];
+            if (admitted && intensity>.01f) admitted->Observe(e,e.submitMs);
+            synth.TriggerEvent(e,intensity);
         }
         synth.SetEnvironment(left_, right_, rain_);
     }
@@ -284,6 +306,7 @@ public:
     uint8_t EndpointVolumePercent() const { return endpointVolumePercent_.load(std::memory_order_acquire); }
     std::string EndpointName() const;
     LatencySummary EventToBuffer() const;
+    audio::RenderReport RenderStats() const;
 
     // Thread-safe event & continuous state submission from the worker loop.
     // False requests DSX/HID fallback for this batch.
@@ -316,6 +339,7 @@ private:
     std::array<audio::RenderCommands, 2> commands_;
     unsigned pending_ = 0;
     audio::AudioBatchLatency batchLatency_;
+    std::atomic<bool> measureRender_{false};
 
     std::string endpointName_;
 };

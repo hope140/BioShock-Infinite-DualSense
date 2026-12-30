@@ -12,16 +12,13 @@ namespace bsi_ds {
 // Smooth perceptual sub-linear curve for footsteps so slow/normal walking has clear
 // heel-strike presence while sprint stays weighty without causing hand numbness.
 struct FootstepProfile {
-    float pulsesPerSecond;
     float strength;
 };
 
 inline FootstepProfile FootstepAtSpeed(float speedUu) {
-    const float t = std::clamp((speedUu - 340.0f) / 260.0f, 0.0f, 1.0f);
-    const float run = t * t * (3.0f - 2.0f * t);
     const float v = std::clamp((speedUu - 60.0f) / 540.0f, 0.0f, 1.0f);
     const float strength = (speedUu <= 1.0f) ? 0.0f : std::clamp(0.28f + 0.72f * std::pow(v, 0.72f), 0.25f, 1.0f);
-    return {1.55f + 0.80f * run, strength};
+    return {strength};
 }
 
 inline SurfaceMaterial ClassifySurfaceMaterial(const char* rawName) {
@@ -39,6 +36,12 @@ inline SurfaceMaterial ClassifySurfaceMaterial(const char* rawName) {
         return SurfaceMaterial::Water;
     if (has("carpet") || has("rug") || has("fabric") || has("cloth") || has("velvet") || has("upholster"))
         return SurfaceMaterial::Carpet;
+    if (has("ceramic") || has("porcelain")) return SurfaceMaterial::Ceramic;
+    if (has("brick")) return SurfaceMaterial::Brick;
+    if (has("hollow")) {
+        if (has("metal") || has("steel")) return SurfaceMaterial::HollowMetal;
+        if (has("wood") || has("plank")) return SurfaceMaterial::HollowWood;
+    }
     if (has("metal") || has("steel") || has("iron") || has("tin") || has("grate") || has("brass") ||
         has("copper") || has("pipe") || has("hull") || has("catwalk"))
         return SurfaceMaterial::Metal;
@@ -60,6 +63,10 @@ inline SurfaceMaterial ClassifySurfaceMaterial(const char* rawName) {
 
 inline const char* SurfaceMaterialName(SurfaceMaterial m) {
     switch (m) {
+        case SurfaceMaterial::Ceramic: return "Ceramic";
+        case SurfaceMaterial::HollowWood: return "HollowWood";
+        case SurfaceMaterial::HollowMetal: return "HollowMetal";
+        case SurfaceMaterial::Brick: return "Brick";
         case SurfaceMaterial::Stone:  return "Stone";
         case SurfaceMaterial::Wood:   return "Wood";
         case SurfaceMaterial::Metal:  return "Metal";

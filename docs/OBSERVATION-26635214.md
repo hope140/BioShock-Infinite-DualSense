@@ -2,7 +2,40 @@
 
 [项目首页](../README.md) · [现有架构](ARCHITECTURE.md) · [观测源码](../src/observe/observe.cpp) · [离线统计](../scripts/Test_Observation.ps1)
 
-## 结论
+## 第八阶段资源复核
+
+只读检查本机主线和 DLC 的压缩包名称表，结合既有场景事件及音效库索引。跳过文件名带 `_LOC_` 的包，每包只检查前部元数据，2,134 个包读取到名称，4 个没有可用结果。名称可来自导入、材质或引用，不证明实际激活。未复制游戏资产或音频到仓库。
+
+| 类别 | 证据与取舍 |
+| --- | --- |
+| 雨效 | 除玩家和镜头模板外，找到 `ColumbiaRain_par`、`NurseryDrizzle_par`、`TearRainDrip_Par` 等。只有归属当前玩家、控制器或镜头且仍活动的组件才参与。纯场景雨幕可能保持安静。排除 `MailRain_par`、血滴、油滴与湿材质 |
+| 局部风 | `XWeatherVolume`、当前风强、方向、推动玩家标志及阵风状态。风强量纲未知，限幅后按相对变化使用，不能证明室内外或整个地图的天气 |
+| 近处破坏 | 主线及 DLC 有玻璃、坍塌粉尘、水花、飞艇和水下爆炸等明确模板。Engine 中存在 LocalToWorld 和 Matrix 名称，实际组件还要通过反射和仿射矩阵校验。未采用泛化的 explosion 字符串搜索，排除预警、远景天空、NPC 持续水花及多部件碎裂 |
+| 声音 | 2903486338 在两套 DLC 飞艇声音数据中都对应 ZepCoreExplodeSFX，33122608 与多处飞艇坠毁关联。3102835621 也出现在音乐事件关联中，3112948469 同时关联对话，均不新增触觉 |
+| 原生与 DLC | `LightningRumble`、`ShakeRumbleRandom` 和 `Container_Rumble` 作为完整名称候选，需进一步验证本地受影响控制器。XCore 区分 XDLC2PlayerController、XDLCCPlayerController，开锁相关类带 XDLCC 前缀。直接结果入口仅接受对应控制器和明确结果 |
+
+本轮实录中的两次爆炸类型伤害相隔 1.172 秒，方向分别为 (-0.57, 0.82) 和 (-0.32, 0.95)。没有同周期的专用环境爆炸证据。回归保留两个独立受击，并另外构造同一次爆炸的早到、晚到和相反方向信号。详见[场景数值测试](../src/tests/world_detail.h)。
+
+## 第五阶段主线实录与后续判断
+
+一次 21 分 41 秒的主线插件日志有 17,222 行，含 14,827 条 SourceProof。前 43 个完整统计周期中，天轨相关信号 123 次，未配对累计 31 次，额外声音负载峰值始终为零。仅凭信号数无法判断上轨次数。机械的 9 条独立记录均显示空间增益 0.55，可能使用未定位回退，缺少定位标志，无法确认。
+
+原生波形启动 371 次，读取到 1,330 个片段观测，均为同振幅和同函数的左右通道。11 分 55 秒附近有连续两段各 4,250 毫秒的剧情波形。21 分 17 秒附近的三个木质接触相隔 141 和 140 毫秒，首次强度 0.624，后两次各 0.180。菜单提交 38 次，稳定确认 32 次，有 6 次暂停恢复。以上为实际软件记录，无法据此断定每个重复候选均造成了实体双响。详见[第六和第七阶段](VALIDATION-1.1.0.md#第六和第七阶段)。
+
+## 现行诊断与历史观测的区别
+
+本轮只读检查本机 Build 26635214 的 `Engine.xxx` 与 `XCore.xxx`，解析导出表分别为 16,113 和 34,134 项。以下信息只证明资源中存在相应类型与字段。没有启动游戏、加载观测 DLL 或录制新实机样本。
+
+| 类型 | 核实的字段与用途 |
+| --- | --- |
+| Engine.ForceFeedbackManager | `CurrentSample` 为 IntProperty，`ElapsedTime` 和 `ScaleAllWaveformsBy` 为 FloatProperty，另有 `FFWaveform`、`bIsPaused` 与 `bAllowsForceFeedback` |
+| ForceFeedbackWaveform 和 WaveformSample | `Samples` 为数组，段时长为浮点，左右幅度与函数编号为字节。另核对 `bIsLooping` 和 XForceFeedbackWaveform 的 `AffectedPlayerController`、`EffectOwner` 两个对象字段 |
+| Actor 和 ActorComponent | `Base` 与 `PhysicsVolume` 为对象，`Velocity` 与 `Acceleration` 为结构。观测使用速度对照，组件归属读取 `Owner`，另校验 `AllComponents` 中的当前成员 |
+| XWeatherVolume | `CurrentGustState` 为字节，`CachedValue_CurrentWindIntensity` 为浮点，`NormalizedWindDirection` 为结构，`WindPushesPlayers` 为布尔位 |
+
+新版正式插件通过现有入口和按类反射记录 [SourceProof](SOURCE_PROOF.md)。旧观测 CSV 没有新字段，无法用来核实当前控件的稳定结果、波形时钟、支撑物与粒子归属。下文保留上一轮实机观察的历史范围和结论。
+
+## 历史结论
 
 菜单优先使用同一列表回调前后的有效索引差，设置项单独检查值变化。物理动作使用本地玩家事件，Wwise 的播放实例帮助关联材质、持续状态和停止。空间方向需要镜头或听者的位置。基准场景的玩家对象固定在同一点，无法代表镜头行程。
 

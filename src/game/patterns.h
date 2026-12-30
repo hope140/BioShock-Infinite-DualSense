@@ -187,9 +187,12 @@ bool MatchesReturn(const uint8_t* code, size_t length, uint8_t retImm);
 bool VerifyRetArity(const uint8_t* addr, uint8_t retImm, size_t scanBytes = 0x260);
 
 // ---- GNames accessors ----
+#if defined(BSI_NAME_FIXTURE)
+void SetTestNames(const uint8_t* const* entries, int32_t count);
+#endif
 int32_t FNameCount();
 bool FNameText(int32_t index, char* out, size_t outSize);
 int32_t FNameFind(const char* text);
-bool FindInputNames(int32_t& move, int32_t& look, int32_t& cursor);
+bool FindInputNames(int32_t& move, int32_t& look, int32_t& cursor, uint64_t until);
 
 } // namespace bsi_ds::patterns

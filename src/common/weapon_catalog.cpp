@@ -363,7 +363,7 @@ TriggerCommand BuildVigorTrigger(const GameStateSnapshot& st,
 
     // On Sky-Line, L2 acts as T-Bar brake/zoom -> dynamic brake tension reacting to real TBarProcessedYStick!
     if (st.onSkyline) {
-        if (st.skylineInputY < -0.05f) {
+        if (std::isfinite(st.skylineInputY) && st.skylineInputY < -0.05f) {
             const float brake = std::clamp(-st.skylineInputY, 0.0f, 1.0f);
             const int force = f(2 + static_cast<int>(std::lround(brake * 4.0f)));
             return TriggerCommand::MakeFeedback(1, force);
@@ -383,16 +383,22 @@ TriggerCommand BuildVigorTrigger(const GameStateSnapshot& st,
         return TriggerCommand::MakeVibration(1, ScaleAmp(5, vMult, cfg.maxTriggerForce), 22);
     }
 
-    const float timeCharge = std::clamp(st.vigorHoldSeconds / 1.15f, 0.0f, 1.0f);
+    const float seconds = std::isfinite(st.vigorHoldSeconds) ? std::max(0.f,st.vigorHoldSeconds) : 0.f;
+    const float timeCharge = std::clamp(seconds / 1.15f, 0.0f, 1.0f);
     const float charge = (st.vigorPreloadLevel > 0) ? std::max(timeCharge, 0.85f) : timeCharge;
     const bool holding = st.vigorHolding || st.vigorPreloadLevel > 0 ||
                          (st.rawLeftTrigger >= 96 && st.vigorFireMode == 1);
 
+    const auto chargeVibration = [&](int amplitude, int frequency) {
+        if (seconds >= 5.2f) return TriggerCommand::MakeFeedback(2,f(2));
+        const float ease = seconds >= 3.6f ? .40f : seconds >= 2.1f ? .68f : 1.f;
+        return TriggerCommand::MakeVibration(2,ScaleAmp(amplitude,vMult*ease,cfg.maxTriggerForce),frequency);
+    };
     switch (st.vigor) {
         case VigorCategory::ShockJockey:
             if (holding) {
                 const int freq = 30 + static_cast<int>(std::lround(charge * 10.0f));
-                return TriggerCommand::MakeVibration(2, ScaleAmp(4 + (charge > 0.5f ? 2 : 0), vMult, cfg.maxTriggerForce), freq);
+                return chargeVibration(4 + (charge > 0.5f ? 2 : 0),freq);
             }
             return TriggerCommand::MakeWeapon(2, 4, f(4));
 
@@ -407,7 +413,7 @@ TriggerCommand BuildVigorTrigger(const GameStateSnapshot& st,
         case VigorCategory::MurderOfCrows:
             if (holding) {
                 const int freq = (charge >= 0.80f) ? 28 : 22;
-                return TriggerCommand::MakeVibration(2, ScaleAmp(4 + (charge >= 0.80f ? 1 : 0), vMult, cfg.maxTriggerForce), freq);
+                return chargeVibration(4 + (charge >= 0.80f ? 1 : 0),freq);
             }
             return TriggerCommand::MakeWeapon(2, 4, f(4));
 
@@ -420,7 +426,7 @@ TriggerCommand BuildVigorTrigger(const GameStateSnapshot& st,
 
         case VigorCategory::Possession:
             if (holding) {
-                return TriggerCommand::MakeVibration(2, ScaleAmp(3 + (charge > 0.6f ? 1 : 0), vMult, cfg.maxTriggerForce), 14);
+                return chargeVibration(3 + (charge > 0.6f ? 1 : 0),14);
             }
             return TriggerCommand::MakeSlopeFeedback(2, 7, f(2), f(4));
 
@@ -450,7 +456,8 @@ TriggerCommand BuildVigorTrigger(const GameStateSnapshot& st,
         case VigorCategory::OldManWinter:
             if (holding) {
                 const int wall = f(4 + static_cast<int>(std::lround(charge * 3.0f)));
-                return TriggerCommand::MakeMultiPosFeedback({0, 1, 2, wall, wall, wall, 2, 1, 0, 0});
+                const int lip = std::min(2,wall);
+                return TriggerCommand::MakeMultiPosFeedback({0, std::min(1,lip), lip, wall, wall, wall, lip, std::min(1,lip), 0, 0});
             }
             return TriggerCommand::MakeWeapon(2, 4, f(5));
 

@@ -3,13 +3,27 @@
     Compiles and runs the standalone 48 kHz offline haptic waveform benchmark (bsi_haptic_bench.exe).
 #>
 [CmdletBinding()]
-param()
+param([string]$ReferenceRoot)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $buildDir = Join-Path $root 'build'
 $objDir = Join-Path $buildDir 'obj\bench'
 [void][IO.Directory]::CreateDirectory($objDir)
+if ($ReferenceRoot) {
+    # Same driver, built twice. Keep all generated files out of the reference tree.
+    $source = (Resolve-Path -LiteralPath (Join-Path $ReferenceRoot 'src')).ProviderPath
+    if ($source -eq (Join-Path $root 'src')) { throw 'Select a separate trusted reference tree.' }
+    $ref = Join-Path $objDir 'reference'
+    [void][IO.Directory]::CreateDirectory($ref)
+    foreach ($folder in 'common','transport','game') {
+        $dst = Join-Path $ref $folder
+        [void][IO.Directory]::CreateDirectory($dst)
+        Get-ChildItem -LiteralPath (Join-Path $source $folder) -File | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination $dst -Force
+        }
+    }
+}
 
 $vcvars = $null
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -75,6 +89,20 @@ cl /nologo /MT /O2 /W4 /EHsc /std:c++20 /utf-8 /DWIN32 /DNOMINMAX /DNDEBUG ^
 exit /b %errorlevel%
 "@
 Set-Content -LiteralPath $cmdFile -Value $cmdBody -Encoding ASCII
+if ($ReferenceRoot) {
+    $cmdRef = Join-Path $objDir 'reference_bench.cmd'
+    $refBody = $cmdBody.Replace('/Isrc ', '/DBSI_BENCH_REFERENCE /Ibuild\obj\bench\reference ').
+        Replace('src\common\','build\obj\bench\reference\common\').
+        Replace('src\transport\','build\obj\bench\reference\transport\').
+        Replace('bsi_haptic_bench.exe','reference_bench.exe')
+    Set-Content -LiteralPath $cmdRef -Value $refBody -Encoding ASCII
+    Write-Host '[A] Reference source, current measurement driver'
+    & cmd.exe /d /c $cmdRef
+    if ($LASTEXITCODE -ne 0) { throw 'Reference bench build failed.' }
+    & (Join-Path $buildDir 'reference_bench.exe')
+    if ($LASTEXITCODE -ne 0) { throw 'Reference bench failed.' }
+    Write-Host '[B] Current source'
+}
 & cmd.exe /d /c $cmdFile
 if ($LASTEXITCODE -ne 0) { throw "Haptic benchmark build failed ($LASTEXITCODE)." }
 

@@ -2,6 +2,21 @@
 
 [项目首页](../README.md) · [运行架构](ARCHITECTURE.md) · [兼容性与实测](ROADMAP.md)
 
+## 复核实录和改动范围
+
+构建使用完整工作树，包括尚未提交和新增的头文件。单独导出时可用 `git ls-files --cached --others --exclude-standard` 列出输入，按相对路径复制后逐文件核验。不要将个人日志、安装配置或构建目录当作发行输入。
+
+编译后可以只在内存里分析已有的单次日志。下面的命令使用标准输入，不需要访问手柄。
+
+```powershell
+$log = Join-Path $env:LOCALAPPDATA 'BSIDualSense\bsi_dualsense.log'
+Get-Content -LiteralPath $log | .\build\bsi_dualsense_tests.exe --offline-session
+```
+
+回放要求单次启动记录以及已开启的波形和段诊断。它会另外用当前材质分类器读取旧的 Surface 和 Unmapped 记录，并统计爆炸伤害。分类结果是观测数，不等于步数。按采集时钟对齐带限频的动作轨迹，沿用生产匹配器。输出的 potentialGun 和 potentialVigor 只表示假设入口成功时可配对的数量，实机仍以 ConsumeAmmo 为准。未保存逐条马达与 PCM 数据的日志无法还原最终手感。没有实录也可用 `--offline` 运行[数值回归](../src/tests/live_regression.h)。
+
+[场景及延迟回归](../src/tests/world_detail.h)覆盖真实日志数值、合成反例、预填充量、延迟分组和受保护的内存读取。没有实机日志时仍会随 `--offline` 执行。运行时日志和静态资源索引无需加入源码树。
+
 ## 构建条件
 
 - Windows 与 PowerShell。编译需要 Visual Studio 2022 或 Build Tools，安装 C++ 桌面开发工具、MSVC x86/x64 和 Windows SDK。
@@ -87,16 +102,30 @@ git log -1 --oneline
 
 ### 测试代码索引
 
+- [世界生命周期](../src/tests/scene_lifetime.h)覆盖切镜、失效、停播、长暂停、乱序与群伤。[来源诊断](../src/tests/source_proof.h)通过模拟属性测试时钟、支撑物、局部风场、雨效归属和诊断队列。使用 `.\scripts\Test_SourceProof.ps1 -SelfTest` 单独测试[日志汇总](SOURCE_PROOF.md)，无需游戏日志。
+
 - [演示时序与复位](../src/tests/showcase.h)覆盖试机中断、A/B 零强度和最后一发。[原生触觉回归](../src/tests/native_upgrades.h)覆盖扳机编码、装填、材质、方向受击、扬声器及触摸板。
 - [设备选择](../src/tests/hid_identity.h)、[传输路由](../src/tests/routing.h)、[音频端点状态](../src/tests/audio_health.h)与[异步通信](../src/tests/controller_io.h)覆盖多设备、热插拔、超时和复位归属。
 - [游戏状态采集](../src/tests/event_capture.h)、[事件排序](../src/tests/event_pipeline.h)与[反馈状态](../src/tests/feedback_state.h)覆盖主线和 DLC 的模拟装备组合、武器槽、最后一发、近战、护盾、天轨和剧情状态。
-- [菜单与移动](../src/tests/exploration.h)验证 USB 和蓝牙模拟输入、列表项变化、脚步同步与估算回退。[交互测试](../src/tests/interactions.h)验证物资增加、装备切换、动作状态和重复通知合并。
+- [跨批次和场景时序](../src/tests/timeline.h)覆盖未刷新的持续音频、过期动作、原生马达和射击反序、换异能、物理通知乱序、对象复用及强制停止。[设备联动](../src/tests/controller_io.h)还验证暂停复位与实际换设备的差异。
+- [菜单与移动](../src/tests/exploration.h)验证 USB 和蓝牙模拟输入、列表项变化、脚步同步和缺少落脚通知时的静默。[交互测试](../src/tests/interactions.h)验证物资增加、装备切换、动作状态和重复通知合并。 [菜单对象测试](../src/tests/menu_reader.h)以模拟元数据替代游戏名称解析，检查实际数组读取、归属、禁用位和列表歧义，不证明游戏内存布局。
 - [握把波形](../src/tests/immersive_audio.h)检查左右分离、释放、限幅与菜单轻触。[游戏声音分析](../src/tests/game_audio_capture.h)只用内存合成样本。
 - [配置保护](../src/tests/config_guard.h)、[诊断与隐私](../src/tests/diagnostics.h)和[延迟统计](../src/tests/latency_stats.h)覆盖文件冲突、撤销、诊断摘要和时间戳。
 
 ## 默认手感基准
 
-运行 `scripts/Test_HapticBench.ps1` 编译独立的 48 kHz 内存波形测试。它核对菜单、脚步材质、枪械、异能、方向受击、雨滴及连续滑行等效果。持续场景取第 6 秒的均方根振幅，单次动作比较峰值、左右分离、频谱和直流偏移。百分比以数字满量程为基准，无法替代实体手柄试机。
+运行 `scripts/Test_HapticBench.ps1` 编译独立的 48 kHz 内存波形测试。它核对菜单、脚步材质、枪械、异能、方向受击、雨滴及连续滑行等效果。新增的[持续负荷基准](../src/tests/sustain_bench.h)分别统计 0–1 秒、5–6 秒和 20–30 秒的左右 RMS、连续刺激时长、安静窗口和进入限幅区的比例。百分比以数字满量程为基准，无法替代实体手柄试机。
+
+有意调整手感时，可指定一份可信的修改前源码，以同一驱动做 A/B。下列命令仅在本机合成与对比。参考树需要包含与当前测试接口兼容的源码。
+
+```powershell
+.\scripts\Test_HapticBench.ps1 -ReferenceRoot ..\reference
+.\scripts\Test_FeedbackParity.ps1 -ReferenceRoot ..\reference -ReportChanges
+```
+
+参考树使用相同输入和通用检查，新版另验收持续负荷及遮蔽目标。`-ReportChanges` 核对输入事件，逐场景输出 `build\feedback-parity\changes.csv`，不会宣称完全一致。`triggers` 包含发送帧的标志，减少马达报文也可能改变该列。`triggerState` 是重建的左右扳机指令状态。默认严格比较仍然要求所有列一致。
+
+[混音回归](../src/tests/feel_mix.h)还验证 44.1、48、96 kHz 的功率窗口、不同渲染块长度、真实变化后的恢复和无效输入静默。[反射测试](../src/tests/lookup_budget.h)在测试程序的合成名称表上运行正式属性遍历代码。仅测试程序定义 `BSI_NAME_FIXTURE`，正式插件不包含替换名称表的入口。
 
 ## 手感输出对照
 
@@ -108,7 +137,7 @@ git log -1 --oneline
 
 结果写入 `build/feedback-parity` 下的两个 `trace.tsv`。默认逐列严格核对。仅在有意调整环境波形时使用 `-AllowAmbientPcmChange`，该开关只允许 `environment` 场景的 `pcm48k4ch` 列变化。
 
-对照覆盖 16 类武器、11 类异能和 5 组组合场景，分别使用模板、较轻和较强三组测试参数。每 8 ms 比对扳机、震动脉冲、DSX 指令、USB 与蓝牙报文和四声道音频数据。它检验相同正常事件输入产生的输出。异常事件的修复由独立回归用例验证。该测试不启动游戏，无法验证 Hook 的实机调用顺序或手柄实际体感。
+对照覆盖 16 类武器、11 类异能、走路、跑步和 5 组组合场景，分别使用模板、较轻和较强三组测试参数。每 8 ms 比对扳机、震动脉冲、DSX 指令、USB 与蓝牙报文和四声道音频数据。脚步用例经过两边各自的采集逻辑，比较相同落脚通知下的力度、侧别和材质。`TestStepSync` 另测通知中断、恢复和只移动不落脚。新增场景单独由 `TestMovingStructures` 测试。该测试不启动游戏，无法验证 Hook 的实机调用顺序或手柄实际体感。
 
 ## 离线耐久测试
 

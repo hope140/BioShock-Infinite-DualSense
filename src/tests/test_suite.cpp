@@ -41,6 +41,8 @@
 #include "game/scene.h"
 #include "game/interaction_points.h"
 #include "game/exploration.h"
+#include "game/menu_reader.h"
+#include "game/world_sources.h"
 #include "game/interactions.h"
 #include "transport/game_audio_capture.h"
 #include "game/event_capture.h"
@@ -106,6 +108,7 @@ using namespace bsi_ds;
 #include "tests/diagnostics.h"
 #include "tests/feedback_state.h"
 #include "tests/exploration.h"
+#include "tests/menu_reader.h"
 #include "tests/interactions.h"
 #include "tests/game_audio_capture.h"
 #include "tests/immersive_audio.h"
@@ -1782,6 +1785,13 @@ void TestAuditFixRegressions() {
 
 #include "tests/latency_stats.h"
 #include "tests/event_pipeline.h"
+#include "tests/timeline.h"
+#include "tests/scene_lifetime.h"
+#include "tests/source_proof.h"
+#include "tests/lookup_budget.h"
+#include "tests/feel_mix.h"
+#include "tests/live_regression.h"
+#include "tests/world_detail.h"
 #include "tests/event_capture.h"
 #include "tests/controller_io.h"
 #include "tests/session_stability.h"
@@ -1792,6 +1802,7 @@ void TestAuditFixRegressions() {
 #include "tests/showcase.h"
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1],"--offline-session")==0) return ReplaySession();
     if (argc == 2 && std::strcmp(argv[1], "--offline-exit-host") == 0)
         return RunExitHost();
     if (argc >= 2 && std::strcmp(argv[1], "--sleep-dummy") == 0) {
@@ -1806,7 +1817,7 @@ int main(int argc, char** argv) {
     }
     const bool offline = argc == 1 || (argc == 2 && std::strcmp(argv[1], "--offline") == 0);
     if (!offline && (argc != 2 || std::strcmp(argv[1], "--hardware") != 0)) {
-        std::fprintf(stderr, "Usage: bsi_dualsense_tests.exe [--offline | --hardware]\n");
+        std::fprintf(stderr, "Usage: bsi_dualsense_tests.exe [--offline | --offline-session | --hardware]\n");
         return 2;
     }
 
@@ -1847,11 +1858,13 @@ int main(int argc, char** argv) {
     TestDiagnostics();
     TestSceneFeedback();
     TestExploration();
+    TestMenuMetadata();
     TestStepSync();
     TestInteractions();
     TestGameAudioCapture();
     TestImmersiveAudio();
     TestSceneSignals();
+    TestMovingStructures();
     TestSceneRegressions();
     TestSampleReadCost();
     TestTransportStability();
@@ -1862,6 +1875,20 @@ int main(int argc, char** argv) {
     TestLatencyStats();
     TestEventCapture();
     TestEventPipeline();
+    TestTimeline();
+    TestSceneTimeline();
+    TestWorldTransitions();
+    TestSourceProof();
+    TestActionOwnership();
+    TestRideAndSpace();
+    TestWorldDetail();
+    TestRenderAccounting();
+    TestGuardedSampleCost();
+    TestFeelMix();
+    TestSustainedControls();
+#if defined(BSI_NAME_FIXTURE)
+    TestLookupBudget();
+#endif
     TestNativeUpgrades();
 
     std::printf("==================================================================\n");

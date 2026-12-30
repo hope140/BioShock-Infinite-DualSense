@@ -1,4 +1,5 @@
 #include "common/logger.h"
+#include "common/feedback_clock.h"
 
 #include <windows.h>
 
@@ -72,7 +73,7 @@ void WriteLine(int reqLevel, const char* tag, const char* fmt, va_list ap) {
         g_level.load(std::memory_order_relaxed) < reqLevel) return;
 
     LogEntry entry{};
-    const uint64_t elapsed = GetTickCount64() - g_startMs;
+    const uint64_t elapsed = FeedbackNowMs() - g_startMs;
     entry.sec = static_cast<unsigned long>(elapsed / 1000);
     entry.ms = static_cast<unsigned long>(elapsed % 1000);
     entry.tid = static_cast<unsigned long>(GetCurrentThreadId());
@@ -116,7 +117,7 @@ Session::Session(const wchar_t* fileName, int level) {
     std::lock_guard<std::mutex> lock(g_mtx);
     if (g_file) return;
     SetLevel(level);
-    g_startMs = GetTickCount64();
+    g_startMs = FeedbackNowMs();
     std::wstring full = dir + L"\\" + (fileName ? fileName : L"bsi_dualsense.log");
     std::wstring prev = full + L".prev";
     MoveFileExW(full.c_str(), prev.c_str(), MOVEFILE_REPLACE_EXISTING);

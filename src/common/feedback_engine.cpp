@@ -1,4 +1,5 @@
 #include "common/feedback_engine.h"
+#include "common/event_queue.h"
 #include "common/weapon_catalog.h"
 
 #include <algorithm>
@@ -75,10 +76,14 @@ void FeedbackEngine::ClearCombatState() {
     weaponGeneration_ = firingGeneration_ = 0;
     playerGeneration_ = 0;
     lastWeaponShotMs_ = 0;
+    automaticSince_ = 0;
+    motion_ = motor_ = {};
     autoShotIntervalMs_ = 0.0f;
     sawTriggerHeldSinceShot_ = false;
     recoilKickUntilMs_ = 0;
     vigorCastKickUntilMs_ = 0;
+    castingGeneration_ = 0;
+    castingVigor_ = VigorCategory::None;
     lastGameHapticMs_ = 0;
     ambientDedupUntilMs_ = 0;
     activeHapticUntilMs_ = 0;
@@ -289,6 +294,7 @@ bool FeedbackEngine::Tick(const GameStateSnapshot& st,
     deferred_ = {};
 
     for (const GameEvent& ev : events) {
+        if (!LiveEvent(ev,st,nowMs)) continue;
         switch (ev.type) {
             case GameEventType::WeaponFired: {
                 lastGameHapticMs_ = nowMs;
@@ -299,6 +305,10 @@ bool FeedbackEngine::Tick(const GameStateSnapshot& st,
                         autoShotIntervalMs_ = 0.0f;
                     }
                     const uint64_t shotMs = (ev.timestampMs != 0 && ev.timestampMs <= nowMs) ? ev.timestampMs : nowMs;
+                    if (!IsAutomaticWeapon(ev.weapon)) automaticSince_ = 0;
+                    else if (!lastWeaponShotMs_ || shotMs < lastWeaponShotMs_ ||
+                             shotMs-lastWeaponShotMs_ > AutoFireWindowMs(ev.weapon) ||
+                             owner != firingGeneration_ || !automaticSince_) automaticSince_ = shotMs;
                     if (IsAutomaticWeapon(ev.weapon) && owner == firingGeneration_ &&
                         lastWeaponShotMs_ != 0 && shotMs > lastWeaponShotMs_) {
                         const uint64_t delta = shotMs - lastWeaponShotMs_;
@@ -312,7 +322,7 @@ bool FeedbackEngine::Tick(const GameStateSnapshot& st,
                     sawTriggerHeldSinceShot_ = (st.rawRightTrigger >= 40);
                     const uint64_t kickMs = RecoilKickDurationMs(ev.weapon);
                     if (kickMs > 0) {
-                        recoilKickUntilMs_ = nowMs + kickMs;
+                        recoilKickUntilMs_ = shotMs + kickMs;
                     }
                     if (cfg_.enableHaptics) {
                         const auto pulse = BuildWeaponShotHaptic(ev.weapon, cfg_);
@@ -395,7 +405,9 @@ bool FeedbackEngine::Tick(const GameStateSnapshot& st,
             }
             case GameEventType::VigorCast: {
                 lastGameHapticMs_ = nowMs;
-                vigorCastKickUntilMs_ = nowMs + 45;
+                castingGeneration_ = ev.vigorGeneration ? ev.vigorGeneration : st.vigorGeneration;
+                castingVigor_ = ev.vigor == VigorCategory::None ? st.vigor : ev.vigor;
+                vigorCastKickUntilMs_ = (ev.timestampMs ? std::min(ev.timestampMs,nowMs) : nowMs) + 45;
                 if (cfg_.enableHaptics) {
                     const bool isTrapOrRelease = (ev.intParam != 0);
                     const auto pulse = BuildVigorCastHaptic(ev.vigor, isTrapOrRelease, cfg_);
@@ -453,7 +465,9 @@ bool FeedbackEngine::Tick(const GameStateSnapshot& st,
             }
             case GameEventType::VigorShieldRelease: {
                 lastGameHapticMs_ = nowMs;
-                vigorCastKickUntilMs_ = nowMs + 45;
+                castingGeneration_ = ev.vigorGeneration ? ev.vigorGeneration : st.vigorGeneration;
+                castingVigor_ = ev.vigor == VigorCategory::None ? st.vigor : ev.vigor;
+                vigorCastKickUntilMs_ = (ev.timestampMs ? std::min(ev.timestampMs,nowMs) : nowMs) + 45;
                 if (cfg_.enableHaptics) {
                     const auto pulse = BuildVigorCastHaptic(VigorCategory::ReturnToSender, true, cfg_);
                     ambientDedupUntilMs_ = std::max(ambientDedupUntilMs_,
@@ -681,19 +695,28 @@ bool FeedbackEngine::Tick(const GameStateSnapshot& st,
     // 1b. Second pass for VanillaRumbleAmbient: NEVER competes with or overrides explicit game events!
     const bool ambientAllowed = (lastGameHapticMs_ == 0) ||
         (nowMs >= lastGameHapticMs_ && (nowMs - lastGameHapticMs_ >= kAmbientDedupWindowMs) && nowMs >= ambientDedupUntilMs_);
-    if (!hasBestHaptic && cfg_.enableHaptics && cfg_.translateAmbientRumble && ambientAllowed) {
+    if (stopAmbient || caps.usesDirectAudioHaptics) motor_ = {};
+    if (!hasBestHaptic && !caps.usesDirectAudioHaptics && !stopAmbient) {
         for (const GameEvent& ev : events) {
-            if (ev.type != GameEventType::VanillaRumbleAmbient) continue;
+            if (ev.type != GameEventType::VanillaRumbleAmbient || !LiveEvent(ev,st,nowMs)) continue;
+            if (!ambientAllowed && (ev.separateMotorMs <= lastGameHapticMs_+24 ||
+                ev.separateMotorMs > ev.timestampMs || nowMs < activeHapticUntilMs_)) continue;
+            if (!std::isfinite(ev.param1) || !std::isfinite(ev.param2)) continue;
             const float l = std::clamp(ev.param1, 0.0f, 1.0f);
             const float r = std::clamp(ev.param2, 0.0f, 1.0f);
             const float mag = std::max(l, r);
             if (mag >= 0.14f) {
+                const bool edge = motor_.Observe(nowMs,1,l,r,.18f);
+                const auto steady = nowMs-motor_.since;
+                if (steady >= 2500 || (!edge && ambientOwnsPulse_ &&
+                    nowMs >= lastHapticSentMs_ && nowMs-lastHapticSentMs_ < 80)) continue;
                 HapticPulseCommand c;
                 const bool blastLike = (l > 0.55f);
                 c.useHdPreset = true;
                 c.waveform = blastLike ? HapticWaveform::PinkNoise : HapticWaveform::Sine;
                 c.frequencyHz = blastLike ? 46 : 78;
-                const float gain = std::clamp(cfg_.ambientHapticsGain * 0.01f, 0.f, 1.f);
+                const float gain = std::clamp(cfg_.ambientHapticsGain * 0.01f, 0.f, 1.f) *
+                    std::clamp((2500.f-float(steady))/1850.f,0.f,1.f);
                 c.hdIntensity = scaleH(static_cast<int>(mag * 215.0f * gain));
                 c.largeMotorLeft = scaleH(static_cast<int>(l * 210.0f * gain));
                 c.smallMotorRight = scaleH(static_cast<int>(r * 190.0f * gain));
@@ -704,10 +727,21 @@ bool FeedbackEngine::Tick(const GameStateSnapshot& st,
         }
     }
 
-    // 2. Continuous background mechanical haptics (Sky-Line rail ride & Vigor hold charge)
-    if (cfg_.enableHaptics && !hasBestHaptic && (nowMs - lastContinuousHapticMs_ >= 85)) {
-        if (st.onSkyline && st.horizontalSpeedUu > 45.0f) {
-            const float speedNorm = std::clamp(st.horizontalSpeedUu / 1200.0f, 0.18f, 1.0f);
+    // 2. Single-pulse fallback. Do not tile 115 ms pulses every 85 ms.
+    const float travelSpeed = st.RailSpeed();
+    const bool rail = travelSpeed > 45;
+    const bool hold = st.vigorHolding && st.vigorHasEnoughSalts && st.vigor != VigorCategory::None &&
+                      std::isfinite(st.vigorHoldSeconds);
+    bool changed = false;
+    if (!cfg_.enableHaptics || caps.usesDirectAudioHaptics || (!rail && !hold)) motion_ = {};
+    else if (rail) {
+        const float brake = std::isfinite(st.skylineInputY) ? std::clamp(-st.skylineInputY,0.f,1.f) : 0;
+        changed = motion_.Observe(nowMs,1,std::min(1.f,travelSpeed/1200.f),brake,.24f);
+    } else changed = motion_.Observe(nowMs,2+unsigned(st.vigor),std::clamp(st.vigorHoldSeconds/1.2f,0.f,1.f),
+                                     0.f,.42f);
+    if (changed && !hasBestHaptic && nowMs-lastContinuousHapticMs_ >= 180) {
+        if (rail) {
+            const float speedNorm = std::clamp(travelSpeed/1200.0f,0.18f,1.0f);
             HapticPulseCommand c;
             c.useHdPreset = true;
             c.waveform = HapticWaveform::PinkNoise;
@@ -715,11 +749,11 @@ bool FeedbackEngine::Tick(const GameStateSnapshot& st,
             c.hdIntensity = scaleH(static_cast<int>(42.0f + speedNorm * 60.0f));
             c.largeMotorLeft = scaleH(static_cast<int>(40.0f + speedNorm * 50.0f));
             c.smallMotorRight = scaleH(static_cast<int>(50.0f + speedNorm * 62.0f));
-            c.durationMs = 115;
+            c.durationMs = 55;
             c.priority = 24;
             consider(c);
             lastContinuousHapticMs_ = nowMs;
-        } else if (st.vigorHolding && st.vigorHasEnoughSalts) {
+        } else if (hold) {
             const float prog = std::clamp(st.vigorHoldSeconds / 1.2f, 0.15f, 1.0f);
             HapticPulseCommand c;
             c.useHdPreset = true;
@@ -748,7 +782,7 @@ bool FeedbackEngine::Tick(const GameStateSnapshot& st,
             c.hdIntensity = scaleH(static_cast<int>(32.0f + prog * 54.0f));
             c.largeMotorLeft = scaleH(static_cast<int>(40.0f + prog * 58.0f));
             c.smallMotorRight = scaleH(static_cast<int>(14.0f + prog * 25.0f));
-            c.durationMs = 115;
+            c.durationMs = 42;
             c.priority = 22;
             consider(c);
             lastContinuousHapticMs_ = nowMs;
@@ -819,9 +853,16 @@ bool FeedbackEngine::Tick(const GameStateSnapshot& st,
     const int measuredAutoHz = (autoShotIntervalMs_ > 15.0f)
         ? static_cast<int>(std::lround(1000.0f / autoShotIntervalMs_))
         : 0;
-    const bool inVigorKick = (nowMs < vigorCastKickUntilMs_);
+    const bool inVigorKick = nowMs < vigorCastKickUntilMs_ &&
+        castingGeneration_ == st.vigorGeneration && castingVigor_ == st.vigor;
 
-    const TriggerCommand desiredR = BuildWeaponTrigger(st, recentlyFired, inRecoilKick, cfg_, measuredAutoHz);
+    auto desiredR = BuildWeaponTrigger(st, recentlyFired, inRecoilKick, cfg_, measuredAutoHz);
+    if (recentlyFired && IsAutomaticWeapon(st.weapon) && automaticSince_ && nowMs >= automaticSince_ &&
+        desiredR.mode == TriggerEffectMode::Vibration) {
+        const auto span = nowMs-automaticSince_;
+        const int ease = span >= 4800 ? 2 : span >= 2400 ? 1 : 0;
+        desiredR.params[1] = std::max(1,desiredR.params[1]-ease);
+    }
     const TriggerCommand desiredL = BuildVigorTrigger(st, cfg_, inVigorKick);
 
     if (needFullSync || desiredR != lastRightTrigger_) {

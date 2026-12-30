@@ -6,10 +6,12 @@
 #include "common/footsteps.h"
 #include "common/weapon_catalog.h"
 #include "game/immersion.h"
+#include "game/scene.h"
 #include "transport/dualsense_audio_haptics.h"
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -147,6 +149,8 @@ void PrintRow(const char* name, const Metrics& m) {
                 name, m.peak * 100.0, m.rms * 100.0, m.peakMs, m.centroidHz,
                 m.bandLowPct + m.bandMidPct, m.bandBuzzPct, m.lrDb, m.dcOffset);
 }
+
+#include "sustain_bench.h"
 
 } // namespace
 
@@ -412,6 +416,7 @@ int main() {
     }
 
     std::printf("====================================================================================================\n");
+    TestSustainedMix(cfg);
     std::printf(" HAPTIC BENCH SUMMARY: %d/%d checks passed (%d failed)\n", g_checks - g_fails, g_checks, g_fails);
     std::printf("====================================================================================================\n");
     return g_fails == 0 ? 0 : 1;

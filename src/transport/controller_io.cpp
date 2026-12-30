@@ -31,7 +31,7 @@ void MergePersistent(ControllerOutputFrame& dest, const ControllerOutputFrame& s
 bool SameRoute(const BackendCapabilities& a, const BackendCapabilities& b) {
     return a.controllerConnected == b.controllerConnected && a.compatibleDevice == b.compatibleDevice &&
            a.backendName == b.backendName && a.connection == b.connection && a.dsxIndex == b.dsxIndex &&
-           a.dsxMac == b.dsxMac && a.binding == b.binding;
+           a.dsxMac == b.dsxMac && SameInputDevice(a.binding,b.binding);
 }
 
 } // namespace
@@ -52,6 +52,7 @@ IoStatus ControllerIo::Snapshot() const {
 
 void ControllerIo::AdvanceLocked() {
     ++status_.epoch;
+    controlUntil_ = 0;
     status_.confirmed = false;
     status_.applied = {};
     status_.lastPulseMs = 0;
@@ -79,6 +80,7 @@ void ControllerIo::UpdateConfig(const ModConfig& cfg) {
     if (reroute || cfg.enabled != cfg_.enabled || cfg.nativeSlotIsDualSense != cfg_.nativeSlotIsDualSense) {
         RequestResetLocked();
         if (reroute) {
+            ++status_.route;
             ClearLatencyLocked();
             status_.caps = {};
             status_.caps.binding.ambiguous = true;
@@ -103,6 +105,14 @@ bool ControllerIo::Reset(bool wait) {
     return resetDone_.wait_for(lock, std::chrono::milliseconds(700),
                                 [&] { return resetCompleted_ >= request || stopping_; }) &&
            resetCompleted_ >= request && resetOk_;
+}
+
+void ControllerIo::RenewControl(uint64_t epoch, uint64_t now) {
+    std::lock_guard lock(mutex_);
+    if (!stopping_ && status_.Connected() && status_.epoch == epoch) {
+        if (controlUntil_ && now > controlUntil_) RequestResetLocked();
+        else controlUntil_ = now + 150;
+    }
 }
 
 bool ControllerIo::Submit(const ControllerOutputFrame& frame, uint64_t epoch) {
@@ -158,7 +168,9 @@ void ControllerIo::Shutdown(bool reset) {
 
 void ControllerIo::PublishLocked(bool sync, uint64_t now) {
     const auto& caps = manager_->Capabilities();
-    if (!SameRoute(caps, status_.caps) || (sync && !awaitingSync_)) {
+    const bool different = !SameRoute(caps, status_.caps);
+    if (different) ++status_.route;
+    if (different || (sync && !awaitingSync_)) {
         AdvanceLocked();
         ClearLatencyLocked();
     }
@@ -178,6 +190,7 @@ void ControllerIo::Run() {
     for (;;) {
         std::unique_lock lock(mutex_);
         if (stopping_) break;
+        if (controlUntil_ && FeedbackNowMs() > controlUntil_) RequestResetLocked();
         const bool changed = std::exchange(reconfigure_, false);
         if (changed) active = cfg_;
         const auto reset = resetRequested_;
@@ -241,6 +254,10 @@ void ControllerIo::Run() {
             }
         }
         const auto now = bsi_ds::FeedbackNowMs();
+        if (controlUntil_ && now > controlUntil_) {
+            RequestResetLocked();
+            continue;
+        }
         if (!active.enabled || !status_.Connected() || now - pendingSince_ > 250) {
             if (pending_.hasHapticPulse) ++status_.expiredPulses;
             AdvanceLocked(); // request a fresh complete state instead of replaying stale commands
@@ -249,8 +266,9 @@ void ControllerIo::Run() {
         ControllerOutputFrame outgoing = pending_;
         pending_ = {};
         hasPending_ = false;
-        if (outgoing.hasHapticPulse && now - pulseSince_ >=
-            static_cast<uint64_t>(std::clamp(outgoing.haptic.durationMs, 20, 100))) {
+        if (outgoing.hasHapticPulse &&
+            ((outgoing.hapticEventMs && now > outgoing.hapticEventMs && now - outgoing.hapticEventMs > 100) ||
+             now - pulseSince_ >= static_cast<uint64_t>(std::clamp(outgoing.haptic.durationMs, 20, 100)))) {
             outgoing.hasHapticPulse = false;
             outgoing.hapticEventMs = 0;
             ++status_.expiredPulses;

@@ -1,4 +1,5 @@
 #pragma once
+#include "game/filter_stats.h"
 
 #include "common/game_state.h"
 
@@ -305,19 +306,19 @@ struct MeleeSwing {
     bool missed = false, confirmed = false;
     bool Hit(const void* source, uint8_t model) {
         // Engine.EWeaponAttackModel: Trace, Radial, Direct, Melee.
-        if (!weapon || source != weapon || model != 3 || missed) return false;
+        if (!weapon || source != weapon || model != 3) return false;
         confirmed = true;
         return true;
     }
     bool Miss(const void* source) {
-        if (!weapon || weapon != source || missed) return false;
+        if (!weapon || weapon != source || missed || confirmed) return false;
         missed = true;
         return true;
     }
     GameEventType Result(bool pairEnabled) const {
         if (!weapon || !pairEnabled) return GameEventType::None;
-        if (missed) return GameEventType::MeleeMiss;
-        return confirmed ? GameEventType::MeleeHit : GameEventType::MeleeSwing;
+        if (confirmed) return GameEventType::MeleeHit;
+        return missed ? GameEventType::MeleeMiss : GameEventType::MeleeSwing;
     }
 };
 
@@ -329,40 +330,103 @@ struct Movement {
     Position last{};
     bool hasPosition = false;
     uint8_t previous = 0;
-    uint64_t fallStart = 0;
+    uint64_t speedSampleMs = 0, lastLandingMs = 0;
     float maxDownwardSpeed = 0.0f;
     uint8_t stairStepStreak = 0;
+    bool contactClosed = false, grounded = false, newFlight = false;
+    float fallDistance = 0;
+    bool strongFlight = false;
 
-    // Returns at most one transition per sample. Discontinuous position data
-    // establishes a fresh baseline rather than a fake high-speed ride or landing.
+    void ClearDescent() {
+        speedSampleMs = 0;
+        maxDownwardSpeed = 0;
+    }
+
+    // The local pawn's PlayFootStepEffects is the sole landing trigger.
+    // EFootStepType 2 = landing, 10 = crouched landing. Either may arrive
+    // just before or after the view sample that first sees the ground.
+    GameEvent LandingEffect(uint32_t kind, uint64_t now) {
+        if ((kind != 2 && kind != 10) || !now) return {};
+        const bool recent = speedSampleMs && now >= speedSampleMs && now - speedSampleMs <= 120;
+        if (lastLandingMs && (now <= lastLandingMs || now-lastLandingMs < 125)) {
+            ++filters.landingCooldown;
+            return {};
+        }
+        // A second callback is not a new contact. Require ground followed
+        // by a new drop. A 140 ms stair bob below the old floor stays quiet.
+        if (contactClosed && (!newFlight || (now-lastLandingMs <= 360 &&
+            fallDistance < 32.f && !strongFlight))) {
+            ++filters.landingEcho;
+            return {};
+        }
+        lastLandingMs = now;
+        contactClosed = true;
+        grounded = previous == 1;
+        newFlight = false;
+        fallDistance = 0;
+        GameEvent event{GameEventType::GroundLanding, now};
+        event.param2 = recent ? maxDownwardSpeed : 0.f;
+        event.param1 = std::clamp((event.param2 - 280.f) / 1100.f, .18f, 1.f);
+        ClearDescent();
+        return event;
+    }
+
+    // Motion samples only emit rail transitions. Vertical speed shapes
+    // the next confirmed landing without triggering one.
     GameEvent Update(GameStateSnapshot& st, uint8_t physics, const Position* pos, float dtSec) {
         GameEvent event{};
         const auto now = st.timestampMs;
         event.timestampMs = now;
         st.isFalling = physics == 2 || physics == 4;
         st.onSkyline = physics == 0x11;
+        st.velocityX = st.velocityY = 0;
         st.horizontalSpeedUu = 0;
         st.verticalSpeedUu = 0;
         st.isOnStairs = false;
         if (!pos || !std::isfinite(pos->x) || !std::isfinite(pos->y) || !std::isfinite(pos->z) ||
             !std::isfinite(dtSec) || dtSec <= 0.0f) {
-            *this = {};
+            // Discard motion history without losing callback de-duplication.
+            hasPosition = false;
+            previous = stairStepStreak = 0;
+            grounded = newFlight = false;
+            fallDistance = 0;
+            ClearDescent();
             return event;
         }
+        const bool wasFalling = previous == 2 || previous == 4;
+        if (speedSampleMs && ((st.isFalling && !wasFalling) || (!st.isFalling && physics != 1) ||
+            now < speedSampleMs || now - speedSampleMs > 150 || dtSec > .15f)) ClearDescent();
         if (hasPosition) {
             const float dx = pos->x - last.x, dy = pos->y - last.y, dz = pos->z - last.z;
             const float xy = dx * dx + dy * dy;
             const float limit = std::max(1200.0f, 7000.0f * dtSec);
             if (xy + dz * dz > limit * limit) {
                 previous = 0;
-                fallStart = 0;
-                maxDownwardSpeed = 0.0f;
+                grounded = newFlight = false;
+                fallDistance = 0;
+                ClearDescent();
                 stairStepStreak = 0;
             } else {
+                if (st.isFalling && !wasFalling) {
+                    newFlight = grounded;
+                    strongFlight = false;
+                    grounded = false;
+                    fallDistance = 0;
+                }
+                if (newFlight && (st.isFalling || (wasFalling && physics == 1)))
+                    fallDistance += std::max(0.f,-dz);
+                if (xy <= (3500.f*dtSec)*(3500.f*dtSec)) {
+                    st.velocityX = dx/dtSec;
+                    st.velocityY = dy/dtSec;
+                }
                 st.horizontalSpeedUu = std::clamp(std::sqrt(xy) / dtSec, 0.0f, 3500.0f);
                 st.verticalSpeedUu = std::clamp(dz / dtSec, -4000.0f, 4000.0f);
-                if (st.isFalling && st.verticalSpeedUu < 0.0f) {
+                // Include the last descent interval. A later walk down
+                // stairs must not refresh the peak from a previous fall.
+                if (dtSec <= .15f && (st.isFalling || (wasFalling && physics == 1))) {
+                    speedSampleMs = now;
                     maxDownwardSpeed = std::max(maxDownwardSpeed, -st.verticalSpeedUu);
+                    if (newFlight && maxDownwardSpeed >= 410.f) strongFlight = true;
                 }
                 if (physics == 1 && st.horizontalSpeedUu > 40.0f &&
                     std::fabs(dz) >= 1.2f && std::fabs(dz) <= 28.0f &&
@@ -374,35 +438,16 @@ struct Movement {
                 st.isOnStairs = (stairStepStreak >= 3);
             }
         }
+        if (physics == 1) grounded = true;
+        if (st.onSkyline) {
+            grounded = newFlight = false;
+            contactClosed = false;
+        }
         hasPosition = true;
         last = *pos;
         if (previous != 0 && previous != physics) {
             if (st.onSkyline) event.type = GameEventType::SkylineAttach;
             else if (previous == 0x11) event.type = GameEventType::SkylineDetach;
-            const bool wasFalling = previous == 2 || previous == 4;
-            if (st.isFalling && !wasFalling) {
-                fallStart = now;
-                maxDownwardSpeed = 0.0f;
-            }
-            if (physics == 1 && wasFalling && fallStart && now >= fallStart) {
-                const uint64_t airMs = now - fallStart;
-                const bool airTriggered = (airMs >= 260);
-                const bool speedTriggered = (maxDownwardSpeed >= 520.0f && airMs >= 180);
-                if (airTriggered || speedTriggered) {
-                    event.type = GameEventType::GroundLanding;
-                    const float timeImpact = airMs > 200
-                        ? std::clamp(static_cast<float>(airMs - 200) / 900.0f, 0.18f, 1.0f)
-                        : 0.18f;
-                    const float velImpact = (maxDownwardSpeed > 280.0f)
-                        ? std::clamp((maxDownwardSpeed - 280.0f) / 1100.0f, 0.18f, 1.0f)
-                        : 0.0f;
-                    event.param1 = std::max(timeImpact, velImpact);
-                }
-            }
-        }
-        if (!st.isFalling) {
-            fallStart = 0;
-            maxDownwardSpeed = 0.0f;
         }
         previous = physics;
         return event;

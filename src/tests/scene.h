@@ -215,6 +215,130 @@ void TestSceneSignals() {
     CHECK(pcm({},false,true) == std::vector<float>(4800 * 4));
 }
 
+void TestMovingStructures() {
+    using namespace bsi_ds;
+    using namespace bsi_ds::scene;
+    using immersion::Mode;
+    g_currentSuite = "Moving structures, docking, transport and structural impacts";
+    std::printf("[SUITE] %s\n", g_currentSuite.c_str());
+    Tracker tracker;
+    View camera{0,0,0,0,true};
+    GameStateSnapshot player{};
+    player.inGameplay = player.playerAlive = true;
+    player.inMenu = false;
+    Batch batch;
+    auto step = [&](uint64_t at, std::initializer_list<Signal> list, Mode mode = Mode::Gameplay,
+                    bool reset = false, float gain = .5f) {
+        batch.Clear();
+        for (auto s : list) { if (!s.ms) s.ms = at; batch.Push(s); }
+        return tracker.Update(batch,camera,player,mode,at,gain,reset);
+    };
+    const auto prep = Posted(1462399051u,31,11);
+    const auto end = Posted(1428200943u,31,12);
+    CHECK(Posted(2285420808u,31,5).kind == Kind::None); // mix change only
+    CHECK(Posted(2844248713u,31,5).kind == Kind::None);
+    CHECK(Posted(1462399051u,31,0).kind == Kind::None);
+    CHECK(Posted(1206218482u,31,10).kind == Kind::Depart);
+    CHECK(Posted(4040531153u,31,10).kind == Kind::Move);
+    CHECK(Posted(3690824147u,31,10).kind == Kind::Approach);
+    CHECK(Posted(2105348656u,31,10).kind == Kind::BridgeSeat);
+    const auto plain = step(1000,{end});
+    CHECK(plain.cueLeft > 0 && tracker.StructureCue().kind == Kind::Latch);
+    const auto teeth = step(1200,{Posted(2117082481u,31,13)});
+    CHECK(teeth.cueRight > teeth.cueLeft);
+    const auto tooth = step(1330,{});
+    CHECK(tooth.cueLeft > tooth.cueRight);
+    tracker.Reset();
+    // Replay the authored 1.628 s preparation-to-seat interval. Keep the
+    // view live so the normal 250 ms discontinuity protection still applies.
+    const auto early = step(2000,{prep},Mode::Scripted);
+    for (unsigned t=2010; t<3600; t+=10) step(t,{},Mode::Scripted);
+    CHECK(step(3600,{}).cueLeft > 2*early.cueLeft);
+    const auto dock = step(3628,{end,end});
+    CHECK(tracker.StructureCue().kind == Kind::Docked && dock.cueLeft > 2*plain.cueLeft);
+    CHECK(dock.cueRight == dock.cueLeft);
+    CHECK(step(3670,{end}).cueLeft < dock.cueLeft);
+    CHECK(step(3820,{}).cueHz < dock.cueHz);
+    CHECK(step(4000,{}).cueLeft > 0);
+    CHECK(!step(4220,{}).cueLeft);
+    CHECK(step(4250,{end}).cueLeft == plain.cueLeft); // proof consumed
+    for (auto stop : {Signal{Kind::StopObject,31}, Signal{Kind::StopObject,globalObject},
+                      Signal{Kind::StopInstance,0,11}}) {
+        tracker.Reset();
+        step(5000,{prep});
+        CHECK(!step(5100,{stop}).cueLeft);
+        CHECK(step(5200,{end}).cueLeft == plain.cueLeft);
+    }
+    tracker.Reset();
+    step(5300,{prep});
+    CHECK(step(5500,{Posted(1428200943u,52,12)}).cueLeft == plain.cueLeft);
+    CHECK(step(5655,{end}).cueLeft == dock.cueLeft);
+    CHECK(!step(5660,{{Kind::StopInstance,0,12}}).cueLeft);
+    tracker.Reset();
+    step(6000,{prep});
+    for (unsigned t=6200; t<=8600; t+=200) step(t,{});
+    CHECK(step(8610,{end}).cueLeft == plain.cueLeft);
+    tracker.Reset();
+    step(9000,{prep});
+    player.paused = true;
+    CHECK(!step(9100,{},Mode::Menu).cueLeft);
+    player.paused = false;
+    CHECK(step(9200,{end}).cueLeft == plain.cueLeft);
+    step(9400,{prep});
+    CHECK(!step(9600,{end},Mode::Gameplay,true).cueLeft);
+    CHECK(step(9610,{end}).cueLeft == plain.cueLeft);
+    CHECK(!step(9700,{prep},Mode::Gameplay,false,0).cueLeft);
+    CHECK(!step(9900,{{Kind::Position,31,0,0,0,0,5500},end}).cueLeft);
+    tracker.Reset();
+    CHECK(!step(10000,{{Kind::Obstruction,31,0,0,1},prep}).cueLeft);
+    CHECK(step(10200,{{Kind::Obstruction,31},end}).cueLeft == plain.cueLeft);
+
+    for (const auto& m : machines) {
+        if (m.kind < Kind::Transit || m.kind > Kind::Bridge) continue;
+        tracker.Reset();
+        const auto start = Posted(m.play,42,100);
+        CHECK(start.source == m.play && start.kind == m.kind);
+        const auto low = step(11000,{start});
+        CHECK(low.machine > 0 && step(11200,{}).machine > low.machine);
+        CHECK(step(11210,{Posted(m.play,42,101),{Kind::StopInstance,0,100}}).machine > 0);
+        CHECK(!step(11300,{Posted(m.stop,42,102)}).machine);
+        step(11400,{start});
+        for (unsigned t=11600; t<=35400; t+=200) step(t,{});
+        CHECK(!step(35410,{}).machine);
+    }
+    tracker.Reset();
+    const auto crash = step(36000,{Posted(4205172318u,7,10),Posted(1309183480u,7,11)});
+    CHECK(crash.cueHz == 38 && crash.cueRight > 0 && !crash.additional[0].right);
+    CHECK(step(36050,{Posted(1309183480u,7,12)}).cueLeft < crash.cueLeft);
+    CHECK(step(36200,{{Kind::Hit}}).additional[0].right > 0);
+    CHECK(!step(36300,{},Mode::Silent).cueLeft);
+
+    // Check the actual grip samples at 48 kHz, including the ramp, impact
+    // and return to silence. Nothing reaches an output device.
+    DualSenseHapticSynth synth;
+    synth.Reset();
+    float peaks[4]{};
+    bool clean = true;
+    for (unsigned t=0; t<2800; t+=8) {
+        const auto now = 40000+t;
+        player.timestampMs = now;
+        player.scene = t == 0 ? step(now,{prep}) : t == 1624 ? step(now,{end}) : step(now,{});
+        synth.UpdateContinuous(player,1.f,now);
+        std::array<float,384*4> pcm{};
+        synth.Render4Ch(pcm.data(),384,48000);
+        auto& peak = peaks[t<1624 ? 0 : t<1800 ? 1 : t<2224 ? 2 : 3];
+        for (size_t i=0; i<pcm.size(); i+=4) {
+            clean &= !pcm[i] && !pcm[i+1] && std::isfinite(pcm[i+2]) && std::isfinite(pcm[i+3]);
+            if (t<2224 || t>=2600)
+                peak = std::max({peak,std::abs(pcm[i+2]),std::abs(pcm[i+3])});
+        }
+    }
+    CHECK(clean && peaks[0] > .01f && peaks[1] > peaks[0]*1.4f && peaks[1] < .5f);
+    CHECK(peaks[2] > .005f && peaks[2] < peaks[1] && peaks[3] < .0001f);
+    std::printf("  Dock PCM peaks: approach %.4f, seat %.4f, tail %.4f, settled %.6f\n",
+                peaks[0],peaks[1],peaks[2],peaks[3]);
+}
+
 // Simulate callback ordering and contention without an engine, pad or device.
 void TestSceneRegressions() {
     using namespace bsi_ds;
@@ -390,32 +514,21 @@ void TestSceneRegressions() {
 
     ex::Navigation nav;
     GameStateSnapshot menu = s;
+    menu.worldEpoch = 9;
     menu.paused = true;
     menu.timestampMs = 3000;
     nav.Poll(menu,3000,0,0,0);
-    nav.Poll(menu,3100,1,0,0);
-    CHECK(nav.Result(ex::MenuResult::Row,3101,12));
-    nav.Poll(menu,3160,1,0,0);
-    CHECK(!nav.Result(ex::MenuResult::Row,3161,13));
-    CHECK(nav.Result(ex::MenuResult::Row,3162,12));
-    nav.Poll(menu,3200,0,0,0);
-    nav.Poll(menu,3250,8,0,0);
-    nav.ValueSample(0,3250);
-    CHECK(!nav.Result(ex::MenuResult::Value,3251));
-    CHECK(!nav.Result(ex::MenuResult::Value,3252,13));
-    nav.Poll(menu,3350,8,0,0);
-    nav.ValueSample(1,3350);
-    CHECK(!nav.Result(ex::MenuResult::Value,3351));
-    CHECK(nav.Result(ex::MenuResult::Value,3352,13));
-    nav.Poll(menu,3400,0,0,0);
-    nav.Poll(menu,3460,0x2000,0,0);
-    CHECK(nav.Result(ex::MenuResult::Back,3461));
-    nav.Sync(s);
-    auto returned = nav.Take(3463);
+    nav.Observe({70,12,1,0,0,1,2,true},3098);
+    nav.Poll(menu,3100,0x2000,0,0);
+    auto resumed = menu;
+    resumed.paused = false;
+    resumed.timestampMs = 3101;
+    nav.Sync(resumed);
+    auto returned = nav.Take(3102);
     CHECK(!returned.menuActive && returned.event.type == E::MenuBack);
     std::vector<GameEvent> out{returned.event};
     immersion::Filter(out,Mode::Gameplay,ModConfig{});
-    CHECK(out.size()==1 && nav.Take(3464).event.type==E::None);
+    CHECK(out.size()==1 && nav.Take(3103).event.type==E::None);
 
     hooks::capture::TrapState trap;
     CHECK(trap.Ready() && !trap.Sample(true) && trap.Consume(0));

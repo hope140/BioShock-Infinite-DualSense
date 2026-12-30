@@ -1156,10 +1156,10 @@ void DrawEnvironmentSettings(AppState& app, bool paired, bool& changed) {
         ImGui::TableSetColumnIndex(0);
         BeginPanel("Interactions");
         DrawSectionTitle("操作与移动");
-        control("菜单轻触", "换行时轻触。改值、确认和返回需匹配游戏提示，按住不连震。",
+        control("菜单轻触", "核对选中项、数值或页面变化。无法确认时保持安静。",
                 cfg.enableMenuHaptics, cfg.menuHapticsGain);
         ImGui::Separator();
-        control("行走脚步", "优先跟随角色脚步，走轻跑重。没有落脚事件时按移动估算。",
+        control("行走脚步", "仅跟随玩家实际落脚通知，走轻跑重。没有通知时不补步。",
                 cfg.enableFootsteps,cfg.footstepGain);
         ImGui::Separator();
         control("探索与交互", "操作机关、拾取补给、切换装备、移动和回盾。连续拾取合并提示。",
@@ -1850,8 +1850,10 @@ void DrawRealtimeDebugTab(AppState& app) {
             {
                 static constexpr const char* kSurfaceNames[] = {
                     "默认 (Default)", "石板 (Stone)", "木板 (Wood)", "金属 (Metal)", "地毯 (Carpet)",
-                    "泥土 (Dirt)", "草地 (Grass)", "碎石 (Gravel)", "浅水 (Water)", "楼梯 (Stairs)"
+                    "泥土 (Dirt)", "草地 (Grass)", "碎石 (Gravel)", "浅水 (Water)", "楼梯 (Stairs)",
+                    "陶瓷 (Ceramic)", "空心木板 (Hollow Wood)", "空心金属 (Hollow Metal)", "砖面 (Brick)"
                 };
+                static_assert(IM_ARRAYSIZE(kSurfaceNames) == int(bsi_ds::SurfaceMaterial::Brick)+1);
                 int sIdx = static_cast<int>(sb.surface);
                 if (sIdx < 0 || sIdx >= IM_ARRAYSIZE(kSurfaceNames)) sIdx = 0;
                 ImGui::PushItemWidth(-S(110.0f));

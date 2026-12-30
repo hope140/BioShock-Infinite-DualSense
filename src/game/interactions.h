@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/game_state.h"
+#include "game/filter_stats.h"
 
 #include <cstdint>
 
@@ -47,6 +48,9 @@ class Interactions {
     uint64_t first_ = 0, combatUntil_ = 0, lastKind_[static_cast<int>(K::Count)]{};
     bool zoomed_ = false, shieldLow_ = false, rail_ = false;
     K best_ = K::Use;
+    GameEvent railAction_{};
+    uint64_t lastRail_ = 0;
+    unsigned followups_ = 0;
 
     static int Priority(K k) {
         switch (k) {
@@ -61,28 +65,40 @@ class Interactions {
 
 public:
     void Combat(uint64_t now) {
+        if (first_) ++filters.interactionCombat;
         first_ = 0;
         combatUntil_ = now + 120;
     }
 
     void Notify(K kind, uint64_t now) {
+        if (kind == K::Transfer || kind == K::Reverse) {
+            // Confirmed controller callbacks can coexist with a gunshot.
+            // Never infer a transfer from a camera turn or an engine noise.
+            if (!rail_ || !sample_ || now < sample_ || now-sample_>100 ||
+                (lastRail_ && now-lastRail_<90)) { ++filters.interactionGate; return; }
+            lastRail_ = now;
+            railAction_ = {GameEventType::Interaction,now};
+            railAction_.intParam = int(kind);
+            return;
+        }
         if (!sample_ || now < sample_ || now < combatUntil_ || now - sample_ > 150 || now - started_ < 160 ||
-            kind < K::Use || kind >= K::Count) return;
-        if ((kind == K::Transfer || kind == K::Reverse) && !rail_) return;
+            kind < K::Use || kind >= K::Count) { ++filters.interactionGate; return; }
         if (first_ && now - first_ > 90) first_ = 0;
         // A single button use may also open a container, grant multiple
         // items and increment several meters across consecutive frames.
         if (kind <= K::Ammo) {
             const bool group = lastLoot_ && now - lastLoot_ < 160;
             lastLoot_ = now;
-            if (group && !first_) return;
+            if (group && !first_) { ++filters.interactionGroup; return; }
         }
         auto& last = lastKind_[static_cast<int>(kind)];
         const uint64_t cooldown = (kind == K::Health || kind == K::Salts || kind == K::Ammo) ? 450 : 140;
-        if (last && now - last < cooldown) return;
-        if (lastSent_ && now - lastSent_ < 115) return;
+        if ((last && now - last < cooldown) || (lastSent_ && now - lastSent_ < 115)) {
+            ++filters.interactionCooldown;
+            return;
+        }
         if (!first_ || Priority(kind) > Priority(best_)) best_ = kind;
-        if (!first_) first_ = now;
+        if (!first_) { first_ = now; followups_ = 0; }
     }
 
     void Sample(const GameStateSnapshot& s, const Readings& r) {
@@ -97,8 +113,10 @@ public:
             player_ = s.playerGeneration;
             started_ = now;
         }
+        if (first_ && now>sample_ && now>first_ && followups_<2) ++followups_;
         sample_ = now;
         rail_ = s.onSkyline;
+        if (!rail_) railAction_ = {};
         const uint32_t gun = r.gun ? s.weaponGeneration : 0;
         const uint32_t vigor = r.vigor ? s.vigorGeneration : 0;
         // A transient empty hand can change the object generation even when
@@ -132,17 +150,28 @@ public:
         zoomed_ = s.weaponZoomed;
     }
 
+    uint64_t Deadline(bool catching=false) const {
+        if (!first_) return 0;
+        if (catching && best_>=K::Pickup && best_<=K::Ammo) return first_+60;
+        if (best_<=K::Pickup) return first_+(followups_>=2 ? 24 : 40);
+        return first_;
+    }
     GameEvent Take(uint64_t now, bool waitingForCatch = false) {
+        if (railAction_.timestampMs) {
+            const auto result = railAction_;
+            railAction_ = {};
+            if (rail_ && now >= result.timestampMs && now-result.timestampMs <= 90) return result;
+            ++filters.interactionLate;
+        }
         if (!first_ || now < first_) return {};
         // Give higher-specificity effects a short window to replace generic
         // UI feedback. No queue of delayed pickup clicks is ever replayed.
-        if (best_ <= K::Pickup && now - first_ < 40) return {};
-        // A resource delta can arrive one sample before the catch enters
-        // perform. Hold only that family, and release on cancellation.
-        if (waitingForCatch && best_ >= K::Pickup && best_ <= K::Ammo && now-first_ < 60) return {};
+        // Shorten ambiguity only after two new player observations.
+        // Keep the full interval on slow frames or a pending catch.
+        if (now < Deadline(waitingForCatch)) return {};
         const auto at = first_;
         first_ = 0;
-        if (now - at > 90) return {};
+        if (now - at > 90) { ++filters.interactionLate; return {}; }
         lastKind_[static_cast<int>(best_)] = lastSent_ = now;
         GameEvent e{GameEventType::Interaction, at};
         e.intParam = static_cast<int32_t>(best_);

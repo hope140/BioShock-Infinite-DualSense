@@ -35,9 +35,51 @@ constexpr bool AmbientLevel(GameEventType type) {
     return type == GameEventType::VanillaRumbleAmbient || type == GameEventType::AmbientStop;
 }
 
+constexpr bool IsVigorEvent(GameEventType type) {
+    using enum GameEventType;
+    return (type >= VigorCast && type <= VigorShieldRelease) || type == SaltsReady || type == VigorTrapArmed;
+}
+
 constexpr bool IsNavigation(GameEventType type) {
     using enum GameEventType;
     return type == MenuNavigate || type == MenuConfirm || type == MenuBack;
+}
+
+constexpr uint64_t EventLifetime(GameEventType type) {
+    using enum GameEventType;
+    if (type == VanillaRumbleAmbient) return 60;
+    if (IsNavigation(type) || type == Footstep || type == Interaction) return 90;
+    return 100;
+}
+
+constexpr bool LiveEvent(const GameEvent& e, const GameStateSnapshot& s, uint64_t now) {
+    if (e.type == GameEventType::AmbientStop) return true;
+    if (e.timestampMs && now > e.timestampMs && now - e.timestampMs > EventLifetime(e.type)) return false;
+    if ((e.worldEpoch && e.worldEpoch != s.worldEpoch) ||
+        (e.playerGeneration && e.playerGeneration != s.playerGeneration)) return false;
+    // A new-hand callback may precede its first view. Never apply an older hand.
+    return (!e.weaponGeneration || e.weaponGeneration >= s.weaponGeneration) &&
+           (!e.vigorGeneration || e.vigorGeneration >= s.vigorGeneration);
+}
+
+constexpr int MeleeRank(GameEventType t) {
+    using enum GameEventType;
+    return t == MeleeExecution ? 4 : t == MeleeHit ? 3 : t == MeleeMiss ? 2 : t == MeleeSwing ? 1 : 0;
+}
+
+// A nested execution and its swing share an action. Independent swings must
+// survive even when the worker drains them together. Anonymous preview events
+// use the batch as their action for backwards compatibility.
+inline bool Superseded(const std::vector<GameEvent>& events, size_t index) {
+    const auto& e = events[index];
+    const int rank = MeleeRank(e.type);
+    for (size_t i = 0; i < events.size(); ++i) {
+        const auto& other = events[i];
+        if (other.action != e.action || other.playerGeneration != e.playerGeneration) continue;
+        const int priority = MeleeRank(other.type);
+        if (priority > rank || (priority == rank && i < index)) return true;
+    }
+    return false;
 }
 
 // Polyphonic 4-channel normalization: preserves footsteps, jumps, interactions and
@@ -48,33 +90,26 @@ inline uint32_t NormalizeEventBatchForAudio(std::vector<GameEvent>& events) {
     if (events.empty()) return 0;
     using enum GameEventType;
     const auto original = events.size();
-    uint32_t present = 0;
-    const auto bit = [](GameEventType type) {
-        const auto index = static_cast<unsigned>(type);
-        return index < 32 ? (1u << index) : 0u;
-    };
-    static_assert(static_cast<unsigned>(VigorTrapArmed) < 32);
+    bool hasRtsRelease = false;
     size_t ambient = original;
     bool foreground = false;
     for (size_t i = 0; i < original; ++i) {
         const auto& e = events[i];
         if (AmbientLevel(e.type)) ambient = i;
         else if (e.type != None) {
-            present |= bit(e.type);
+            hasRtsRelease |= e.type == VigorShieldRelease;
             // The game may submit its motor copy before or after the same hit.
             // Keep independent footfalls and pickups, but never layer the copy.
             if (HasDiscretePulse(e.type) && EventRank(e.type) >= 2 &&
                 e.type != Interaction && !IsNavigation(e.type)) foreground = true;
         }
     }
-    const bool hasRtsRelease = (present & bit(VigorShieldRelease)) != 0;
     size_t used = 0;
     for (size_t i = 0; i < original; ++i) {
         const auto& e = events[i];
         if (e.type == None) continue;
         if (AmbientLevel(e.type) && (i != ambient || (foreground && e.type != AmbientStop))) continue;
-        if (e.type == MeleeSwing && (present & (bit(MeleeMiss) | bit(MeleeHit) | bit(MeleeExecution)))) continue;
-        if (e.type == MeleeHit && (present & bit(MeleeMiss))) continue;
+        if (MeleeRank(e.type) && Superseded(events,i)) continue;
         if (hasRtsRelease && e.type == VigorCast && e.vigor == VigorCategory::ReturnToSender) continue;
         if (used != i) events[used] = e;
         ++used;
@@ -89,12 +124,7 @@ inline uint32_t NormalizeEventBatch(std::vector<GameEvent>& events) {
     if (events.empty()) return 0;
     using enum GameEventType;
     const auto original = events.size();
-    uint32_t present = 0;
-    const auto bit = [](GameEventType type) {
-        const auto index = static_cast<unsigned>(type);
-        return index < 32 ? (1u << index) : 0u;
-    };
-    static_assert(static_cast<unsigned>(VigorTrapArmed) < 32);
+    bool hasRtsRelease = false;
     bool explicitPulse = false;
     size_t interaction = original;
     size_t ambient = original;
@@ -106,10 +136,9 @@ inline uint32_t NormalizeEventBatch(std::vector<GameEvent>& events) {
             interaction = i;
         } else if (HasDiscretePulse(e.type) && e.type != Footstep && !IsNavigation(e.type)) {
             explicitPulse = true;
-            present |= bit(e.type);
+            hasRtsRelease |= e.type == VigorShieldRelease;
         }
     }
-    const bool hasRtsRelease = (present & bit(VigorShieldRelease)) != 0;
     size_t used = 0;
     for (size_t i = 0; i < original; ++i) {
         const auto& e = events[i];
@@ -117,10 +146,7 @@ inline uint32_t NormalizeEventBatch(std::vector<GameEvent>& events) {
         if (AmbientLevel(e.type) && (i != ambient || (explicitPulse && e.type != AmbientStop))) continue;
         if (e.type == Interaction && (explicitPulse || i != interaction)) continue;
         if (e.type == Footstep && (explicitPulse || interaction != original)) continue;
-        if (e.type == MeleeSwing && (present & (bit(MeleeMiss) | bit(MeleeHit) | bit(MeleeExecution)))) continue;
-        // A miss marker is direct evidence. A hit inferred from the same swing
-        // must not be rendered as a second independent voice.
-        if (e.type == MeleeHit && (present & bit(MeleeMiss))) continue;
+        if (MeleeRank(e.type) && Superseded(events,i)) continue;
         if (hasRtsRelease && e.type == VigorCast && e.vigor == VigorCategory::ReturnToSender) continue;
         if (used != i) events[used] = e;
         ++used;
@@ -137,7 +163,19 @@ public:
 
     void Push(const GameEvent& event) {
         if (event.type == GameEventType::None) return;
-        if (AmbientLevel(event.type) && ambient_ < size_) {
+        // A stop cannot be evicted by a full burst of shots. Keep a single
+        // out-of-band cancellation, superseded by the next motor level.
+        if (event.type == GameEventType::AmbientStop) {
+            if (stop_.type != GameEventType::None || ambient_ < size_) ++coalesced_;
+            stop_ = event;
+            if (ambient_ < size_) {
+                std::move(data_.begin()+ambient_+1,data_.begin()+size_,data_.begin()+ambient_);
+                --size_;
+                ambient_ = kCapacity;
+            }
+            return;
+        }
+        if (event.type == GameEventType::VanillaRumbleAmbient && ambient_ < size_) {
             data_[ambient_] = event;
             ++coalesced_;
             return;
@@ -160,16 +198,21 @@ public:
             std::move(data_.begin() + victim + 1, data_.end(), data_.begin() + victim);
             --size_;
         }
-        if (AmbientLevel(event.type)) ambient_ = size_;
+        if (AmbientLevel(event.type)) {
+            stop_ = {};
+            ambient_ = size_;
+        }
         data_[size_++] = event;
     }
 
     void Drain(std::vector<GameEvent>& out) {
         out.assign(data_.begin(), data_.begin() + size_);
+        if (stop_.type != GameEventType::None) out.push_back(stop_);
         Clear();
     }
     void Clear() {
         size_ = 0;
+        stop_ = {};
         ambient_ = kCapacity;
     }
     uint32_t Dropped() const { return dropped_; }
@@ -177,6 +220,7 @@ public:
 
 private:
     std::array<GameEvent, kCapacity> data_{};
+    GameEvent stop_{};
     size_t size_ = 0;
     size_t ambient_ = kCapacity;
     uint32_t dropped_ = 0;

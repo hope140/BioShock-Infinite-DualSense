@@ -2,6 +2,7 @@
 
 #include "common/config.h"
 #include "common/game_state.h"
+#include "transport/sustain.h"
 
 #include <algorithm>
 #include <array>
@@ -55,6 +56,11 @@ class ImmersiveSynth {
         if (phase >= kTau) phase -= kTau;
         return std::sin(phase);
     }
+    static float Tone(float& phase, float hz, float dt) {
+        phase += kTau*hz*dt;
+        if (phase >= kTau) phase -= kTau;
+        return Carrier(phase);
+    }
     static float Random(uint32_t& seed) {
         seed ^= seed << 13;
         seed ^= seed >> 17;
@@ -76,20 +82,40 @@ class ImmersiveSynth {
             wanted = Unit(x);
             life = wanted > 0 ? kTimeout : 0;
         }
-        float Next(float dt) {
+        float Next(float dt, float attack = .018f) {
+            if (!Active()) return 0;
             if (life > 0) life -= dt;
             if (life <= 0) wanted = 0;
-            Follow(value, wanted, dt, 0.018f, 0.008f);
+            Follow(value, wanted, dt, attack, 0.008f);
             return value;
         }
         bool Active() const { return value > 0 || wanted > 0; }
     };
 
+    struct DynamicLevel : Level {
+        Detail edge;
+        void Set(float x) {
+            const bool fresh = !Active();
+            Level::Set(x);
+            if (fresh && wanted>0) edge.Begin();
+            edge.Observe(wanted,.055f,.65f);
+        }
+        float Mix(float dt, float carrier, float& change) {
+            change += carrier*edge.Next(dt);
+            return carrier;
+        }
+    };
     struct Grip {
-        Level motor, bass;
+        DynamicLevel motor, bass;
         uint32_t driftSeed, dropSeed;
         float nextDrop;
-        float motorPhase = 0, bassPhase = 0;
+        float motorPhase = 0, bassPhase = 0, pitch = 0, targetPitch = 0;
+        float motorAge = 0, quiet = 0;
+        void Rest(float seconds) {
+            if (!motorAge) return;
+            quiet += seconds;
+            if (quiet > .16f) motorAge = std::max(0.f,motorAge-5.f*seconds);
+        }
         float drift = 0, driftTarget = 0, nextDrift = 0;
         float dropAge = 0, dropPeriod = 0, dropHz = 0, dropStrength = 0;
 
@@ -118,21 +144,38 @@ class ImmersiveSynth {
             return level * dropStrength * sample;
         }
 
-        float Next(float dt, float motorHz, float bassHz, float rain) {
+        float Motor(float dt, float hz, float& change) {
             const float m = motor.Next(dt);
+            if (m <= 0) { Rest(dt); return 0; }
+            // Unclassified sustained force feedback can hold for seconds.
+            // Preserve its onset, then let a flat bed recede independently
+            // of new world detail or recoil. Do not renew on stream writes.
+            quiet = 0;
+            motorAge = std::min(9.f,motorAge+dt);
+            const float x = std::clamp((motorAge-1.15f)/6.4f,0.f,1.f);
+            const float settle = 1.f-.96f*x*x*(3.f-2.f*x);
+            const float edge = motor.edge.Next(dt);
+            pitch += (targetPitch-pitch)*std::min(1.f,dt*90.f);
+            const float sample = .26f*m*Tone(motorPhase,hz+8.f*m+pitch,dt);
+            change += sample*edge;
+            return sample*(settle+(1.f-settle)*edge);
+        }
+        float Next(float dt, float motorHz, float bassHz, float rain, float& transient, float& change) {
+            float tone = Motor(dt,motorHz,change);
+            const float m = motor.value;
             const float b = bass.Next(dt);
-            float tone = 0;
-            if (m > 0) tone = 0.26f * m * Wave(motorPhase, motorHz + 8.0f * m, dt);
             if (b > 0) {
                 if ((nextDrift -= dt) <= 0) {
                     nextDrift = 0.10f + 0.14f * Random(driftSeed);
                     driftTarget = 4.0f * Random(driftSeed) - 2.0f;
                 }
                 drift += (driftTarget - drift) * (dt / (0.050f + dt));
-                tone += 0.18f * b * (1.0f - 0.90f * m) * Wave(bassPhase, bassHz + drift, dt);
+                tone += bass.Mix(dt,.18f*b*(1.f-.90f*m)*Tone(bassPhase,bassHz+drift,dt),change);
             }
             // The stronger carrier leaves less headroom for incidental rain.
-            return tone + 0.12f * (1.0f - 0.85f * std::max(b, m)) * Rain(dt, rain);
+            if (rain>0 || dropPeriod>0)
+                transient += 0.12f * (1.0f - 0.85f * std::max(b, m)) * Rain(dt, rain);
+            return tone;
         }
     };
 
@@ -260,6 +303,49 @@ class ImmersiveSynth {
             gritCutoffHz = 300.0f;
 
             switch (surface) {
+                case SurfaceMaterial::Ceramic:
+                    contactHz = (188.f+30.f*st)*crouchPitch;
+                    contactDur = .010f;
+                    contactAmp *= 1.08f;
+                    weightAmp *= .88f;
+                    modalDur = .026f;
+                    modalHz = 218.f;
+                    modalHz2 = 278.f;
+                    modalAmp = .20f;
+                    gritAmp = .015f;
+                    break;
+                case SurfaceMaterial::Brick:
+                    contactHz = (121.f+34.f*st)*crouchPitch;
+                    contactDur = .016f;
+                    modalHz = 136.f;
+                    modalAmp = .10f;
+                    weightDur *= .92f;
+                    gritCutoffHz = 242.f;
+                    gritDur = .038f;
+                    gritAmp = .17f;
+                    break;
+                case SurfaceMaterial::HollowWood:
+                    contactHz = (111.f+26.f*st)*crouchPitch;
+                    weightStartHz = 58.f+12.f*st;
+                    weightEndHz = 36.f;
+                    weightAmp *= .90f;
+                    modalDelay = .006f;
+                    modalDur = .076f;
+                    modalHz = 82.f;
+                    modalHz2 = 135.f;
+                    modalAmp = .36f;
+                    gritAmp = .035f;
+                    break;
+                case SurfaceMaterial::HollowMetal:
+                    contactHz = (165.f+36.f*st)*crouchPitch;
+                    modalDelay = .003f;
+                    modalDur = .064f;
+                    modalHz = 128.f;
+                    modalHz2 = 258.f;
+                    modalAmp = .40f;
+                    weightAmp *= .92f;
+                    gritAmp = .04f;
+                    break;
                 case SurfaceMaterial::Wood:
                     surfGain = 1.04f;
                     contactHz = (118.0f + 28.0f * st) * crouchPitch;
@@ -458,35 +544,39 @@ class ImmersiveSynth {
     Grip right_{0x574C89B1u, 0x2F81AB93u, 0.015f};
     Level rain_;
     struct SceneGrip {
-        Level air, contact, machine, cue;
+        DynamicLevel air, machine;
+        Level contact;
         struct Accent {
             Level gain;
             float phase = 0, hz = 100;
-            void Set(float level, float frequency) {
+            bool result = false;
+            void Set(float level, float frequency, bool isResult) {
                 gain.Set(level);
+                if (gain.wanted > 0) result = isResult;
                 if (std::isfinite(frequency) && frequency > 0) hz = std::clamp(frequency, 30.f, 260.f);
             }
-        } extra[2];
-        float enginePhase = 0, engineHz = 47, cuePhase = 0, cueHz = 100;
+        } accents[4];
+        float enginePhase = 0, engineHz = 47;
         float drift = 0, carrier = 0, impulse = 0, hz = 0;
         bool Active() const {
-            return air.Active() || contact.Active() || machine.Active() || cue.Active() ||
-                   extra[0].gain.Active() || extra[1].gain.Active();
+            return air.Active() || contact.Active() || machine.Active() || accents[0].gain.Active() ||
+                   accents[1].gain.Active() || accents[2].gain.Active() || accents[3].gain.Active();
         }
-        float Next(float dt, float base) {
+        float Next(float dt, float base, float& transient, float& result, float& change) {
             if (!Active()) return 0;
             float sample = 0;
-            const float wind = air.Next(dt), impact = contact.Next(dt);
+            const float wind = air.Next(dt), impact = contact.Next(dt,.004f);
             if (wind > 0) {
-                const float gust = Wave(drift, 1.2f + .01f * base, dt);
-                sample = .11f * wind * (.8f + .2f*gust) * Wave(carrier, base + 7.f*gust, dt);
+                const float gust = Tone(drift, 1.2f + .01f * base, dt);
+                sample = air.Mix(dt,.11f*wind*(.8f+.2f*gust)*Tone(carrier,base+7.f*gust,dt),change);
             }
-            if (impact > 0) sample += .34f * impact * Wave(impulse, hz, dt);
-            const float motor = machine.Next(dt), accent = cue.Next(dt);
-            if (motor > 0) sample += .20f * motor * Wave(enginePhase, engineHz, dt);
-            if (accent > 0) sample += .46f * accent * Wave(cuePhase, cueHz, dt);
-            for (auto& a : extra) if (a.gain.Active())
-                sample += .46f * a.gain.Next(dt) * Wave(a.phase, a.hz, dt);
+            if (impact > 0) transient += .34f * impact * Wave(impulse, hz, dt);
+            const float motor = machine.Next(dt);
+            if (motor > 0) sample += machine.Mix(dt,.20f*motor*Tone(enginePhase,engineHz,dt),change);
+            for (auto& a : accents) if (a.gain.Active()) {
+                const float env = a.gain.Next(dt, a.result ? .0028f : .012f);
+                (a.result ? result : transient) += .46f * env * Wave(a.phase, a.hz, dt);
+            }
             return sample;
         }
     } worldL_, worldR_;
@@ -499,24 +589,27 @@ class ImmersiveSynth {
     bool busy_ = false;
 
 public:
+    bool Busy() const { return busy_; }
+    void RestMotors(float seconds) { left_.Rest(seconds); right_.Rest(seconds); }
     void SetScene(const SceneTexture& scene) {
+        left_.targetPitch=right_.targetPitch=std::isfinite(scene.nativePitch) ?
+            std::clamp(scene.nativePitch,-8.f,22.f) : 0.f;
         worldL_.air.Set(scene.windLeft);
         worldR_.air.Set(scene.windRight);
         worldL_.contact.Set(scene.impactLeft);
         worldR_.contact.Set(scene.impactRight);
-        worldL_.machine.Set(scene.machine);
-        worldR_.machine.Set(scene.machine);
-        worldL_.cue.Set(scene.cueLeft);
-        worldR_.cue.Set(scene.cueRight);
-        for (unsigned i = 0; i < 2; ++i) {
+        const float pan = std::isfinite(scene.machinePan) ? std::clamp(scene.machinePan,-1.f,1.f) : 0;
+        worldL_.machine.Set(scene.machine*(1.f-.34f*std::max(0.f,pan)));
+        worldR_.machine.Set(scene.machine*(1.f+.34f*std::min(0.f,pan)));
+        worldL_.accents[0].Set(scene.cueLeft,scene.cueHz,scene.cueResult);
+        worldR_.accents[0].Set(scene.cueRight,scene.cueHz,scene.cueResult);
+        for (unsigned i = 0; i < std::size(scene.additional); ++i) {
             const auto& more = scene.additional[i];
-            worldL_.extra[i].Set(more.left, more.hz);
-            worldR_.extra[i].Set(more.right, more.hz);
+            worldL_.accents[i+1].Set(more.left, more.hz,more.result);
+            worldR_.accents[i+1].Set(more.right, more.hz,more.result);
         }
         if (std::isfinite(scene.machineHz) && scene.machineHz > 0)
             worldL_.engineHz = worldR_.engineHz = std::clamp(scene.machineHz, 30.f, 100.f);
-        if (std::isfinite(scene.cueHz) && scene.cueHz > 0)
-            worldL_.cueHz = worldR_.cueHz = std::clamp(scene.cueHz, 30.f, 260.f);
         if (std::isfinite(scene.impactHz) && scene.impactHz > 0)
             worldL_.hz = worldR_.hz = std::clamp(scene.impactHz, 30.f, 260.f);
         busy_ = busy_ || worldL_.Active() || worldR_.Active();
@@ -606,21 +699,42 @@ public:
                              float combatEnvL, float combatEnvR,
                              float contEnvL, float contEnvR) {
         float menuL = 0, menuR = 0;
-        MixSplit(dt, l, r, menuL, menuR, combatEnvL, combatEnvR, contEnvL, contEnvR);
-        l += menuL;
-        r += menuR;
+        Background bed{};
+        MixSplit(dt, l, r, menuL, menuR, combatEnvL, combatEnvR, contEnvL, contEnvR,bed);
+        l += menuL + bed.left;
+        r += menuR + bed.right;
     }
 
+    struct Background {
+        float left = 0, right = 0, restoreL = 0, restoreR = 0;
+    };
+    // Evaluated once per audio block. Controls cannot change inside a
+    // render call. Only bypass sidechain processing at exactly unity.
+    bool MotorsOnly() const {
+        return busy_ && !worldL_.Active() && !worldR_.Active() && !left_.bass.Active() &&
+               !right_.bass.Active() && !rain_.Active() && !menu_.Active() &&
+               !foot_.Active() && !action_.Active() && locoGainL_==1 && locoGainR_==1 &&
+               ambGainL_==1 && ambGainR_==1;
+    }
+    void MixMotors(float dt, Background& bed) {
+        if (!busy_) { RestMotors(dt); return; }
+        bed.left = left_.Motor(dt,49,bed.restoreL);
+        bed.right = right_.Motor(dt,72,bed.restoreR);
+        busy_ = left_.motor.Active() || right_.motor.Active();
+    }
     // Separate menu mixing helper so main synth can run DC blocker strictly on tactile buses
     // while keeping menu cues crisp and bit-exact silent after their stop window.
     void MixSplit(float dt, float& tactileL, float& tactileR, float& menuL, float& menuR,
-                  float combatEnvL, float combatEnvR, float contEnvL, float contEnvR) {
-        if (!busy_) return;
+                  float combatEnvL, float combatEnvR, float contEnvL, float contEnvR, Background& bed) {
+        if (!busy_) { RestMotors(dt); return; }
         const float rain = rain_.Next(dt);
         // Identified world effects have their own envelopes. Battle attenuates
         // each hand below without cutting unrelated sources for 260 ms.
-        const float ambL = left_.Next(dt, 49, 44, rain) + worldL_.Next(dt, 55.f);
-        const float ambR = right_.Next(dt, 72, 51, rain) + worldR_.Next(dt, 64.f);
+        float transientL = 0, transientR = 0, resultL = 0, resultR = 0;
+        bed.left = left_.Next(dt,49,44,rain,transientL,bed.restoreL);
+        bed.right = right_.Next(dt,72,51,rain,transientR,bed.restoreR);
+        bed.left += worldL_.Next(dt,55.f,transientL,resultL,bed.restoreL);
+        bed.right += worldR_.Next(dt,64.f,transientR,resultR,bed.restoreR);
 
         float locoL = 0.0f, locoR = 0.0f;
         foot_.Mix(dt, locoL, locoR);
@@ -641,8 +755,14 @@ public:
         Follow(ambGainL_, targetAmbL, dt, 0.055f, 0.002f);
         Follow(ambGainR_, targetAmbR, dt, 0.055f, 0.002f);
 
-        tactileL += ambL * ambGainL_ + locoL * locoGainL_;
-        tactileR += ambR * ambGainR_ + locoR * locoGainR_;
+        bed.left *= ambGainL_;
+        bed.right *= ambGainR_;
+        bed.restoreL *= ambGainL_;
+        bed.restoreR *= ambGainR_;
+        // Target, lock and catch results are short, already bounded cues.
+        // Preserve most of the confirmation even under a simultaneous shot.
+        tactileL += transientL*ambGainL_ + locoL*locoGainL_ + resultL*(.78f+.22f*ambGainL_);
+        tactileR += transientR*ambGainR_ + locoR*locoGainR_ + resultR*(.78f+.22f*ambGainR_);
 
         menu_.Mix(dt, menuL, menuR);
 

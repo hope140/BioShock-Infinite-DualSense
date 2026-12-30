@@ -192,7 +192,7 @@ if errorlevel 1 exit /b 1
 echo [5/7] Compiling bsi_dualsense_tests.exe (x86 automated test suite)...
 cl /nologo /MT /O2 /W4 /EHsc /std:c++20 /utf-8 /DWIN32 /DNOMINMAX /DNDEBUG ^
   /Isrc /Ibuild\obj /Ithird_party\minhook\src ^
-  /Fo"$ObjDir\tst\\" ^
+  /DBSI_NAME_FIXTURE /Fo"$ObjDir\tst\\" ^
   /Fe"$BuildDir\bsi_dualsense_tests.exe" ^
   src\common\config.cpp ^
   src\common\logger.cpp ^
@@ -211,6 +211,7 @@ cl /nologo /MT /O2 /W4 /EHsc /std:c++20 /utf-8 /DWIN32 /DNOMINMAX /DNDEBUG ^
   src\transport\controller_io.cpp ^
   src\game\watchdog_session.cpp ^
   src\game\patterns.cpp ^
+  src\game\ue3_reflect.cpp ^
   src\game\module_id.cpp ^
   src\gui\config_guard.cpp ^
   src\gui\live_controller_session.cpp ^

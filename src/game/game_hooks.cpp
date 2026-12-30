@@ -1,6 +1,7 @@
 #include "game/game_hooks.h"
 #include "common/feedback_clock.h"
 #include "game/exploration.h"
+#include "game/menu_reader.h"
 #include "game/interaction_points.h"
 #include "game/interactions.h"
 #include "game/feedback_state.h"
@@ -40,7 +41,12 @@ struct FRotator {
 std::mutex g_stateMtx;
 GameStateSnapshot g_snapshot{};
 detail::PlayerInput g_playerInput{};
+uint32_t g_inputEpoch = 0; // protected by g_stateMtx
+uint64_t g_requireViewAfter = 0;
 exploration::Capture g_exploration{};
+exploration::MenuReader g_menuReader; // game thread only
+std::atomic<bool> g_menuCapture{false}, g_menuPresent{false};
+std::atomic<unsigned> g_menuReads{}, g_menuPages{}, g_menuRows{}, g_menuValues{};
 exploration::Interactions g_interactions{};
 detail::SceneRumble g_sceneRumble{};
 bool g_gameMotorActive = false; // Protected by g_stateMtx.
@@ -57,10 +63,15 @@ scene::Mailbox g_sceneInbox;
 std::atomic<uint32_t> g_particleCalls{}, g_particleUs{}, g_spatialCalls{}, g_spatialUs{};
 std::atomic<bool> g_weatherCapture{false};
 scene::View g_sceneView; // protected by g_stateMtx
-std::atomic<bool> g_sceneCapture{false};
+std::atomic<bool> g_sceneCapture{false}, g_waveCapture{false};
 bool g_sceneInstalled = false;
 WeatherSources g_weather{};
 PlayerSources g_sources{};
+proof::Journal g_proof;
+proof::Reader<> g_reader;
+proof::Family g_family{};
+uint64_t g_nextFamilyMs = 0;
+bool g_probing = false, g_weatherHooks = false;
 void PushScene(scene::Signal signal);
 
 void WakeFeedback() {
@@ -71,7 +82,6 @@ std::atomic<bool> g_hooksActive{false};
 std::atomic<uint32_t> g_callbacksInFlight{0};
 std::mutex g_dynamicHookMtx;
 bool g_enableDetailedMelee = false; // Published at Install, immutable until callbacks drain.
-bool g_footstepHook = false; // Same lifetime as g_enableDetailedMelee.
 
 // Count the original call too: its MinHook trampoline must stay allocated
 // until every detour that entered before disabling hooks has returned.
@@ -111,11 +121,37 @@ bool OnGameThread() {
 
 // Telemetry counters
 std::atomic<uint32_t> g_viewPointCalls{0};
+uint32_t g_pendingViews = 0;
 std::atomic<uint32_t> g_samplesPublished{0};
 std::atomic<uint32_t> g_playingSamples{0};
 // At most 100 samples/s, drained every 30 s. Record one integer while
 // publishing the snapshot; the worker handles percentiles and logging.
 std::array<uint32_t, 4096> g_sampleCosts{};
+// Instrument only detailed diagnostics. Accumulate locally, then publish
+// in the already held snapshot lock. No sort or formatting on the game thread.
+struct SampleSlices {
+    enum Stage { Controller, Input, Pawn, Scene, Vitals, Movement, Inventory, Gun, Vigor, Probe, Wait, Publish, Count };
+    uint32_t us[Count]{};
+    uint64_t last = 0;
+    void End(Stage stage) {
+        if (!last) return;
+        const auto t=FeedbackNowUs();
+        us[stage]+=uint32_t(t-last);
+        last=t;
+    }
+};
+struct SampleProfile {
+    SampleSlices worst{};
+    uint64_t sums[SampleSlices::Count]{};
+    uint32_t peak=0,count=0,exhausted=0;
+    void Add(const SampleSlices& cost,uint32_t total,bool spent) {
+        if (!cost.last) return;
+        ++count;
+        exhausted+=spent;
+        if (total>peak) { peak=total; worst=cost; }
+        for (unsigned i=0;i<SampleSlices::Count;++i) sums[i]+=cost.us[i];
+    }
+} g_sampleProfile;
 size_t g_costCount = 0;
 uint32_t g_costSkipped = 0, g_detailedCount = 0;
 std::atomic<uint32_t> g_playerStepEffects{0};
@@ -136,10 +172,14 @@ int g_installedCount = 0;
 int g_failedCount = 0;
 bool g_mhInit = false;
 
-void PushEvent(const GameEvent& ev) {
-    std::lock_guard<std::mutex> lock(g_stateMtx);
+uint32_t g_eventSerial = 0;
+void EnqueueLocked(GameEvent ev, const GameStateSnapshot& owner) {
+    ev.sequence = ++g_eventSerial;
+    ev.capturedUs = FeedbackNowUs();
+    ev.worldEpoch = owner.worldEpoch;
+    ev.playerGeneration = owner.playerGeneration;
+    if (IsVigorEvent(ev.type) && !ev.vigorGeneration) ev.vigorGeneration = owner.vigorGeneration;
     g_eventQueue.Push(ev);
-    if (g_tracking.load(std::memory_order_relaxed)) WakeFeedback();
 }
 
 // Cache only successfully resolved names. A reused actor with a different
@@ -150,6 +190,7 @@ struct CachedWeaponId {
     WeaponCategory weaponCat = WeaponCategory::None;
     VigorCategory vigorCat = VigorCategory::None;
     int32_t maxMag = 0;
+    uint64_t nextCapacity = 0;
     char name[64] = {};
 };
 CachedWeaponId g_cachedRh{};
@@ -165,6 +206,7 @@ bool RefreshWeaponId(const void* obj, bool isVigor, CachedWeaponId& cache) {
         cache.weaponCat = WeaponCategory::None;
         cache.vigorCat = VigorCategory::None;
         cache.maxMag = 0;
+        cache.nextCapacity = 0;
     }
     if (!archetype || cache.name[0]) return changed;
     char name[64]{};
@@ -266,7 +308,7 @@ BoolProp g_propInCine{"bInCinematicMode"};
 
 int32_t g_fnMoveIgnoredIdx = -1, g_inputCursor = 0;
 int32_t g_fnLookIgnoredIdx = -1;
-bool g_fnIgnoredTried = false;
+uint64_t g_nextInputScan = 0;
 
 uint32_t g_pawnMaxHealthOff = 0;
 int g_pawnMaxHealthState = 0;
@@ -294,8 +336,21 @@ capture::VigorHold g_hold{};
 capture::Reload g_reload{};
 capture::FireAttempt* g_attempt = nullptr;
 reflect::PropertyScan g_pcScan, g_pawnScan, g_meterScan;
-bool g_wasLoading = false;
+bool g_wasLoading = false, g_wasAlive = false;
 uint32_t g_worldEpoch = 0;
+std::atomic<uint32_t> g_sceneWorld{0};
+std::atomic<uint32_t> g_captureRevision{0};
+uint32_t g_actionSerial = 0, g_meleeAction = 0;
+void PushEvent(GameEvent ev) {
+    // Only direct game-thread hooks call this helper.
+    if (IsVigorEvent(ev.type)) ev.vigorGeneration = g_cachedLh.id.generation;
+    ev.action = MeleeRank(ev.type) && g_meleeAction ? g_meleeAction : ++g_actionSerial;
+    std::lock_guard lock(g_stateMtx);
+    if (!g_tracking.load(std::memory_order_relaxed) || g_life.generation != g_snapshot.playerGeneration) return;
+    if (ev.type == GameEventType::GroundLanding) g_exploration.Landed(ev.timestampMs);
+    EnqueueLocked(ev,g_snapshot);
+    WakeFeedback();
+}
 capture::ClassKey g_pcClass{}, g_pawnClass{}, g_meterClass{};
 const void* g_shieldClass = nullptr;
 float g_prevHealth = -1.0f;
@@ -310,6 +365,13 @@ int32_t g_lastViewYaw = 0;
 bool g_hasViewPose = false;
 const void* g_lastFloorMatPtr = nullptr;
 SurfaceMaterial g_lastFloorMat = SurfaceMaterial::Default;
+struct FloorName {
+    int32_t index = -1;
+    SurfaceMaterial material = SurfaceMaterial::Default;
+    char text[96]{};
+};
+std::array<FloorName,32> g_floorNames{};
+bool g_collectingWeather = false;
 capture::TrapState g_trap{};
 capture::SaltsThreshold g_saltsThreshold{};
 
@@ -326,11 +388,20 @@ SurfaceMaterial ResolveFloorSurface(void* pawn) {
     char firstName[96]{};
     for (int depth = 0; depth < 4 && obj; ++depth) {
         int32_t nameIdx = -1;
-        char nameBuf[96]{};
-        if (patterns::ReadField(obj, patterns::kUObjectNameIndexOffset, nameIdx) &&
-            patterns::FNameText(nameIdx, nameBuf, sizeof(nameBuf)) && nameBuf[0]) {
+        if (patterns::ReadField(obj, patterns::kUObjectNameIndexOffset, nameIdx) && nameIdx>0) {
+            auto& cached=g_floorNames[unsigned(nameIdx)%g_floorNames.size()];
+            if (cached.index!=nameIdx) {
+                cached={};
+                if (!patterns::FNameText(nameIdx,cached.text,sizeof(cached.text)) || !cached.text[0]) {
+                    g_lastFloorMatPtr=nullptr; // transient name-table miss: retry on the next view
+                    return SurfaceMaterial::Default;
+                }
+                cached.index=nameIdx;
+                cached.material=ClassifySurfaceMaterial(cached.text);
+            }
+            const auto& nameBuf=cached.text;
             if (depth == 0) strcpy_s(firstName, nameBuf);
-            const SurfaceMaterial mat = ClassifySurfaceMaterial(nameBuf);
+            const SurfaceMaterial mat = cached.material;
             if (mat != SurfaceMaterial::Default) {
                 g_lastFloorMat = mat;
                 if (g_enableDiagnosticTrace.load(std::memory_order_relaxed)) {
@@ -492,6 +563,8 @@ void __fastcall DetourStaticMeleePerform(void* self, void* edx) {
     }
     const auto generation = g_life.generation;
     capture::MeleeSwing swing{self};
+    const uint32_t parentAction = g_meleeAction;
+    if (!parentAction) g_meleeAction = ++g_actionSerial;
     auto* previous = g_swing;
     g_swing = &swing;
     if (g_origStaticMeleePerform) g_origStaticMeleePerform(self, edx);
@@ -502,6 +575,7 @@ void __fastcall DetourStaticMeleePerform(void* self, void* edx) {
         g_meleeEvents.fetch_add(1, std::memory_order_relaxed);
         PushEvent({outcome, bsi_ds::FeedbackNowMs()});
     }
+    g_meleeAction = parentAction;
 }
 
 void __fastcall DetourStaticMeleeMiss(void* self, void* edx) {
@@ -596,9 +670,38 @@ void __fastcall DetourOnPlayerLeftSkyline(void* self, void* edx) {
     PushEvent({GameEventType::SkylineDetach, now});
 }
 
+// Called from the latched game thread only, including during a frozen pause
+// view. No UE or property reads under the state lock.
+void ObserveMenuView(const void* pc, uint64_t now) {
+    if (!pc || !g_menuPresent.load(std::memory_order_relaxed) ||
+        !g_menuCapture.load(std::memory_order_relaxed) || !g_menuReader.Due(now)) return;
+    const auto view = g_menuReader.Read(pc,now);
+    const bool trace = g_enableDiagnosticTrace.load(std::memory_order_relaxed);
+    if (trace) {
+        ++g_menuReads;
+        if (view.page) ++g_menuPages;
+        if (view.Selected()) ++g_menuRows;
+        if (view.Selected() && view.option >= 0 && view.value >= 0) ++g_menuValues;
+    }
+    exploration::MenuDecision decision = exploration::MenuDecision::Idle;
+    bool accepted = false, owned = false;
+    int action = 0;
+    {
+        std::lock_guard lock(g_stateMtx);
+        owned = detail::OwnsInput(g_playerInput.source,g_nativeSlotIsDualSense.load());
+        accepted = g_exploration.ObserveMenu(g_snapshot,view,now,trace ? &decision : nullptr);
+        if (trace) action = int(g_exploration.MenuAction());
+    }
+    if (accepted) WakeFeedback();
+    if (trace) g_proof.Note(now,proof::Topic::Menu,exploration::DecisionName(decision),
+        owned ? "player" : "unassigned",g_menuReader.Reason(),
+        {view.depth,view.tab,int(view.Selected()),int(view.option>=0),int(view.value>=0),action},accepted);
+}
+
 void SampleGameStateOnGameThread(void* pc, uint64_t nowMs, uint64_t previousMs) {
     const uint64_t startUs = FeedbackNowUs();
-    const bool gap = !detail::IsFresh(previousMs, nowMs);
+    SampleSlices slices;
+    const bool gap = !detail::LiveControl(previousMs, nowMs);
     const float dtSec = gap ? 0.016f : std::max(0.005f, static_cast<float>(nowMs - previousMs) * 0.001f);
     g_sampleStage.store("controller", std::memory_order_relaxed);
     const bool detailed = g_tracking.load(std::memory_order_relaxed) ||
@@ -615,11 +718,15 @@ void SampleGameStateOnGameThread(void* pc, uint64_t nowMs, uint64_t previousMs) 
         g_propCine.state = g_propInCine.state = 0;
         if (g_fnMoveIgnoredIdx < 0 || g_fnLookIgnoredIdx < 0) {
             g_inputCursor = 0;
-            g_fnIgnoredTried = false;
+            g_nextInputScan = 0;
         }
     }
     const bool observing = g_sceneCapture.load(std::memory_order_relaxed);
     const bool weather = observing && g_weatherCapture.load(std::memory_order_relaxed);
+    const bool trace = g_enableDiagnosticTrace.load(std::memory_order_relaxed) &&
+                       g_enabled.load(std::memory_order_relaxed);
+    if (trace) slices.last=startUs;
+    const bool readWaves = trace || (detailed && g_waveCapture.load(std::memory_order_relaxed));
     reflect::LookupBudget budget;
     if (pcClass && namesReady) {
         const unsigned found = g_pcScan.Advance(pc, pcClass, nowMs, budget, {
@@ -627,14 +734,20 @@ void SampleGameStateOnGameThread(void* pc, uint64_t nowMs, uint64_t previousMs) 
             {{g_propInCine.name}, "BoolProperty", &g_propInCine.off, &g_propInCine.mask},
             {{"CurrentActiveCatchItemMode"}, "ByteProperty", observing ? &g_sources.mode_ : nullptr},
             {{"SpawnedItemToCatch"}, "ObjectProperty", observing ? &g_sources.item_ : nullptr},
-            {{"ForceFeedbackManager"}, "ObjectProperty", observing ? &g_sources.manager_ : nullptr},
+            {{"ForceFeedbackManager"}, "ObjectProperty", (observing || readWaves) ? &g_sources.manager_ : nullptr},
             {{"PlayerCamera"}, "ObjectProperty", weather ? &g_sources.camera_ : nullptr}});
         g_propCine.state = (found & 1) != 0;
         g_propInCine.state = (found & 2) != 0;
-        if (!g_fnIgnoredTried && budget.Available())
-            g_fnIgnoredTried = patterns::FindInputNames(g_fnMoveIgnoredIdx, g_fnLookIgnoredIdx, g_inputCursor);
+        if ((g_fnMoveIgnoredIdx < 0 || g_fnLookIgnoredIdx < 0) && nowMs >= g_nextInputScan &&
+            budget.Available()) {
+            const int32_t before = g_inputCursor;
+            if (patterns::FindInputNames(g_fnMoveIgnoredIdx,g_fnLookIgnoredIdx,g_inputCursor,budget.until))
+                g_nextInputScan = nowMs+1000; // newly appended names can be discovered later
+            else if (before == g_inputCursor) g_nextInputScan = nowMs+50;
+        }
     }
 
+    slices.End(SampleSlices::Controller);
     // Slow 500ms poll for IsMoveInputIgnored / IsLookInputIgnored via cached FName indices
     if (!detailed) {
         g_lastSlowPollMs = 0;
@@ -656,6 +769,7 @@ void SampleGameStateOnGameThread(void* pc, uint64_t nowMs, uint64_t previousMs) 
         g_cachedInputLocked = locked;
     }
 
+    slices.End(SampleSlices::Input);
     g_sampleStage.store("player", std::memory_order_relaxed);
     int32_t pauseVal = 0;
     int32_t loadVal = 0;
@@ -679,7 +793,9 @@ void SampleGameStateOnGameThread(void* pc, uint64_t nowMs, uint64_t previousMs) 
 
     bool validPlayerInput = false;
     {
+        slices.End(SampleSlices::Pawn);
         std::lock_guard<std::mutex> lock(g_stateMtx);
+        slices.End(SampleSlices::Wait);
         validPlayerInput = g_playerInput.Apply(snap, nowMs);
     }
 
@@ -693,6 +809,7 @@ void SampleGameStateOnGameThread(void* pc, uint64_t nowMs, uint64_t previousMs) 
     if (readable) body.Get<patterns::kUObjectClassOffset>(pawnClass);
     snap.inGameplay = readable;
     snap.inMenu = !readable;
+    g_menuPresent.store(exploration::MenuFor(snap) != exploration::Menu::None,std::memory_order_relaxed);
     snap.playerAlive = readable && (deadFlags & 1u) == 0;
     const bool playing = snap.playerAlive && !snap.paused && !snap.inLoading &&
                          !snap.inCinematic && !snap.inputLocked;
@@ -701,12 +818,23 @@ void SampleGameStateOnGameThread(void* pc, uint64_t nowMs, uint64_t previousMs) 
     const bool capturePlayer = playing && detailed;
     const bool worldChanged = pc != g_life.controller || pawn != g_life.pawn || classChanged ||
                               (pawnClass && pawnClass != g_life.pawnClass) ||
-                              (snap.inLoading && !g_wasLoading);
-    if (worldChanged) ++g_worldEpoch;
+                              snap.inLoading != g_wasLoading || snap.playerAlive != g_wasAlive;
+    if (worldChanged) {
+        g_floorNames={};
+        if (!++g_worldEpoch) ++g_worldEpoch; // zero means no published world
+        g_menuReader = {};
+    }
     g_wasLoading = snap.inLoading;
+    g_wasAlive = snap.playerAlive;
     snap.worldEpoch = g_worldEpoch;
     const bool newLife = g_life.Observe(pc, pawn, pawnClass, capturePlayer, gap);
-    if (newLife) ResetPerPawnTransientState();
+    if (newLife) {
+        // The current detour already supplied a fresh pose. Preserve it on
+        // the first frame after a new pawn, pause or scripted input lock.
+        const bool pose = g_hasViewPose;
+        ResetPerPawnTransientState();
+        g_hasViewPose = pose;
+    }
     if (g_pawnClass.Changed(pawnClass)) g_pawnMaxHealthState = g_pawnShieldState = 0;
     if (pawnClass && namesReady && (capturePlayer || observing)) {
         const unsigned found = g_pawnScan.Advance(pawn, pawnClass, nowMs, budget, {
@@ -714,12 +842,12 @@ void SampleGameStateOnGameThread(void* pc, uint64_t nowMs, uint64_t previousMs) 
             {{"RechargeShield", "XRechargeShield", "Shield", "ShieldActor", "ActiveShield", "PersonalShield"},
              "ObjectProperty", &g_pawnShieldOff},
             {{"TimeLastEnemyKill"}, "FloatProperty", observing ? &g_sources.kill_ : nullptr},
-            {{"Velocity"}, "StructProperty", observing ? &g_sources.velocity_ : nullptr},
             {{"AllComponents", "Components"}, "ArrayProperty", weather ? &g_sources.components_ : nullptr}});
         g_pawnMaxHealthState = (found & 1) != 0;
         g_pawnShieldState = (found & 2) != 0;
     }
     g_latchedPawn.store(capturePlayer ? pawn : nullptr, std::memory_order_relaxed);
+    slices.End(SampleSlices::Pawn);
     snap.playerGeneration = g_life.generation;
     if (!detailed || !readable || snap.inLoading) {
         g_inLighthouse = false;
@@ -732,34 +860,71 @@ void SampleGameStateOnGameThread(void* pc, uint64_t nowMs, uint64_t previousMs) 
         g_nextLevelCheck = nowMs + 1000;
     }
     snap.lighthouse = g_inLighthouse;
+    if (worldChanged) g_reader = {};
+    else if (newLife || gap) g_reader.Invalidate();
+    if (trace || observing) {
+        if (!g_probing || worldChanged || (g_family == proof::Family::Unknown && nowMs >= g_nextFamilyMs)) {
+            g_nextFamilyMs = nowMs + 1000;
+            char cls[96]{};
+            g_family = namesReady && reflect::ClassNameOf(pc,cls,sizeof(cls)) ?
+                proof::Classify(cls) : proof::Family::Unknown;
+        }
+    }
+    if (trace) {
+        g_proof.Begin(g_family,snap.worldEpoch);
+        g_proof.Note(nowMs,proof::Topic::Session,detail::SampleName(snap),"controller",
+                     !namesReady ? "metadata" : !g_sceneInstalled ? "no-scene-hooks" :
+                     !observing ? "scene-off" : "observing",
+                     {int(g_menuCapture.load()),int(observing),int(weather),int(g_weatherHooks)});
+    }
+    g_probing = trace || observing;
+    // Catch, kill, native cue/loop and rain. Publish only with the matching
+    // snapshot. The worker drains the mailbox before acquiring g_stateMtx.
+    std::array<scene::Signal,8> local{};
+    size_t collected = 0;
+    auto collect = [&](scene::Signal signal) {
+        if (signal.kind != scene::Kind::None && collected < local.size()) local[collected++] = signal;
+    };
     if (g_sceneInstalled) {
-        if (worldChanged || !weather) g_weather = {};
+        if (worldChanged || g_collectingWeather!=weather) g_weather = {};
+        g_collectingWeather=weather;
         if (!observing || gap || snap.inLoading || !snap.playerAlive || snap.paused || !namesReady) {
             g_sources.ClearEdges();
             g_weather.Recheck();
         } else {
-            g_sources.Sample(pc, pawn, nowMs, playing, budget, PushScene);
+            g_sources.Sample(pc, pawn, nowMs, playing, budget, collect);
             snap.waitingForCatch = g_sources.WaitingForCatch();
             if (weather) {
+                g_weather.FlushBursts(nowMs,budget,collect);
                 g_weather.Discover(pawn, pc, g_sources.components_, g_sources.camera_, nowMs, budget);
-                PushScene(g_weather.Refresh(nowMs));
+                collect(g_weather.Refresh(nowMs,pawn,pc,g_sources.components_,g_sources.camera_,
+                                          budget,trace ? &g_proof : nullptr));
             }
-            FVector velocity{};
-            const auto offset = g_sources.velocity_;
-            if (phys == 1 && offset && body.GetAt(offset, velocity))
-                snap.stationaryVelocity = velocity.x*velocity.x + velocity.y*velocity.y < 22.f*22.f;
         }
     }
 
-    // At most one damage event, shield hit, movement transition, hold release, and vigor ready/trap cue.
+    slices.End(SampleSlices::Scene);
+    // At most one damage event, shield hit, rail transition, hold release, and vigor ready/trap cue.
     // Publish the sampled events and their corresponding snapshot under one lock.
     std::array<GameEvent, 6> sampled{};
     exploration::Readings readings{};
     auto publish = [&](const FVector* position) {
+        // Share validated fields with the optional trace. Always run last
+        // under the existing view deadline, even with diagnostics enabled.
+        const bool scripted = observing && !snap.paused && (snap.inCinematic || snap.inputLocked);
+        if ((trace || scripted || (capturePlayer && (readWaves || observing))) && namesReady &&
+            snap.playerAlive && !snap.inLoading) {
+            g_reader.SamplePlayer(pc,pawn,g_sources.manager_,nowMs,budget,trace ? &g_proof : nullptr,
+                                  readWaves || scripted,trace || (observing && playing),snap);
+            if (!playing) { snap.wave = {}; snap.support = {}; snap.weather = {}; }
+            if (trace && !weather) g_proof.Note(nowMs,proof::Topic::Rain,"missing","unknown","capture-off");
+        } else g_reader.Invalidate();
+        slices.End(SampleSlices::Probe);
         g_sampleStage.store("publish", std::memory_order_relaxed);
         snap.weaponGeneration = g_cachedRh.id.generation;
         snap.vigorGeneration = g_cachedLh.id.generation;
         std::lock_guard lock(g_stateMtx);
+        slices.End(SampleSlices::Wait);
         if (newLife || !playing) {
             g_eventQueue.Clear();
             g_gameMotorActive = false;
@@ -768,23 +933,29 @@ void SampleGameStateOnGameThread(void* pc, uint64_t nowMs, uint64_t previousMs) 
         if (g_sceneInstalled) {
             g_sceneView = {g_lastViewLoc.x, g_lastViewLoc.y, g_lastViewLoc.z, g_lastViewYaw,
                            g_hasViewPose && readable && !snap.inLoading};
+            g_sceneWorld.store(snap.playerAlive && !snap.inLoading ? snap.worldEpoch : 0,
+                               std::memory_order_release);
+            for (size_t i=0; i<collected; ++i) PushScene(local[i]);
         }
-        g_exploration.Sample(snap, phys, position, g_footstepHook);
+        g_exploration.Sample(snap, phys, position);
         if (validPlayerInput && detail::OwnsInput(g_playerInput.source, g_nativeSlotIsDualSense.load()))
             g_interactions.Sample(snap, readings);
         else g_interactions = {};
         bool notify = newLife;
         if (playing) for (const auto& ev : sampled) {
             if (ev.type == GameEventType::None) continue;
-            g_eventQueue.Push(ev);
+            EnqueueLocked(ev,snap);
             notify = true;
         }
         if (notify && g_tracking.load(std::memory_order_relaxed)) WakeFeedback();
         g_samplesPublished.fetch_add(1, std::memory_order_relaxed);
         if (playing) g_playingSamples.fetch_add(1, std::memory_order_relaxed);
         if (g_costCount < g_sampleCosts.size()) {
-            g_sampleCosts[g_costCount++] = static_cast<uint32_t>(
-                std::min<uint64_t>(UINT32_MAX, FeedbackNowUs() - startUs));
+            slices.End(SampleSlices::Publish);
+            const uint64_t finish = trace ? slices.last : FeedbackNowUs();
+            const auto elapsed = uint32_t(std::min<uint64_t>(UINT32_MAX,finish-startUs));
+            g_sampleCosts[g_costCount++] = elapsed;
+            g_sampleProfile.Add(slices,elapsed,!budget.remaining || finish>=budget.until);
             if (detailed) ++g_detailedCount;
         } else ++g_costSkipped;
     };
@@ -792,6 +963,7 @@ void SampleGameStateOnGameThread(void* pc, uint64_t nowMs, uint64_t previousMs) 
         g_meleeObject = nullptr;
         if (std::isfinite(curHealth)) snap.health = curHealth;
         publish(nullptr);
+        ObserveMenuView(pc,nowMs);
         return;
     }
     g_sampleStage.store("vitals", std::memory_order_relaxed);
@@ -823,6 +995,7 @@ void SampleGameStateOnGameThread(void* pc, uint64_t nowMs, uint64_t previousMs) 
                 dmgEv.type = GameEventType::DamageTaken;
                 dmgEv.timestampMs = nowMs;
                 dmgEv.param1 = std::clamp(delta / std::max(50.0f, maxHp), 0.05f, 1.0f);
+                dmgEv.inferred = true;
                 sampled[0] = dmgEv;
             }
         }
@@ -863,6 +1036,7 @@ void SampleGameStateOnGameThread(void* pc, uint64_t nowMs, uint64_t previousMs) 
         SelectShield(nullptr);
     }
 
+    slices.End(SampleSlices::Vitals);
     FVector pos{};
     uint32_t stance = 0;
     if (phys == 1 && body.Get<points::kPawnStance>(stance)) {
@@ -872,12 +1046,12 @@ void SampleGameStateOnGameThread(void* pc, uint64_t nowMs, uint64_t previousMs) 
     snap.groundSurface = ResolveFloorSurface(pawn);
     const bool knownPos = body.Get<patterns::kActorLocationOffset>(pos);
     sampled[2] = g_movement.Update(snap, phys, knownPos ? &pos : nullptr, dtSec);
-    if (sampled[2].type == GameEventType::GroundLanding) {
-        sampled[2].surface = snap.groundSurface;
-    } else if (sampled[2].type == GameEventType::SkylineDetach) {
+    if (sampled[2].type == GameEventType::SkylineAttach) g_lastDirectSkylineDetachMs = 0;
+    if (sampled[2].type == GameEventType::SkylineDetach) {
         const bool recentDirectDetach = g_lastDirectSkylineDetachMs && nowMs >= g_lastDirectSkylineDetachMs &&
                                         (nowMs - g_lastDirectSkylineDetachMs) < 150;
         if (recentDirectDetach) sampled[2] = {};
+        else sampled[2].inferred = true;
     }
     if (sampled[2].type == GameEventType::SkylineAttach || sampled[2].type == GameEventType::SkylineDetach)
         g_skylineEvents.fetch_add(1, std::memory_order_relaxed);
@@ -893,6 +1067,7 @@ void SampleGameStateOnGameThread(void* pc, uint64_t nowMs, uint64_t previousMs) 
         }
     }
 
+    slices.End(SampleSlices::Movement);
     // Equipped RH Gun & LH Vigor (fast direct AXInventoryManager read)
     g_sampleStage.store("inventory", std::memory_order_relaxed);
     void* mgr = nullptr;
@@ -910,10 +1085,13 @@ void SampleGameStateOnGameThread(void* pc, uint64_t nowMs, uint64_t previousMs) 
     void* rhGun = gunReady ? slots.gun.item : nullptr;
     void* lhVigor = vigorReady ? slots.vigor.item : nullptr;
 
+    slices.End(SampleSlices::Inventory);
     g_sampleStage.store("gun", std::memory_order_relaxed);
     uint32_t wFlags = 0;
-    if (rhGun && patterns::IsMemoryReadable(rhGun, patterns::kWeaponCurChargeOffset + 4) &&
-        patterns::ReadField(rhGun, patterns::kWeaponFlagsOffset, wFlags)) {
+    // One guarded copy for flags, magazine, reserve and heat. A new
+    // sample always validates the covered pages, including guard flags.
+    patterns::FieldBlock<patterns::kWeaponFlagsOffset, patterns::kWeaponCurChargeOffset+4> gun(rhGun);
+    if (gun.Get<patterns::kWeaponFlagsOffset>(wFlags)) {
         snap.weapon = g_cachedRh.weaponCat;
         readings.gun = true;
         strcpy_s(snap.weaponArchetype, g_cachedRh.name);
@@ -923,29 +1101,31 @@ void SampleGameStateOnGameThread(void* pc, uint64_t nowMs, uint64_t previousMs) 
         snap.weaponZoomed = (wFlags & 0x00400000u) != 0;
 
         g_reload.Sample(snap.weaponReloading);
-        patterns::FieldBlock<patterns::kWeaponAmmoCountOffset, patterns::kWeaponSpareAmmoOffset + 4> ammo(rhGun);
-        const bool mag = ammo.Get<patterns::kWeaponAmmoCountOffset>(snap.ammoInMag);
-        const bool reserve = ammo.Get<patterns::kWeaponSpareAmmoOffset>(snap.spareAmmo);
+        const bool mag = gun.Get<patterns::kWeaponAmmoCountOffset>(snap.ammoInMag);
+        const bool reserve = gun.Get<patterns::kWeaponSpareAmmoOffset>(snap.spareAmmo);
         if (mag && reserve && snap.ammoInMag >= 0 && snap.ammoInMag < 100000 &&
             snap.spareAmmo >= 0 && snap.spareAmmo < 100000)
             readings.ammo = snap.ammoInMag + snap.spareAmmo;
         int32_t maxMag = 0;
-        if (SafeCallIntGetter(patterns::kWeaponGetRawMaxAmmoCountRva, rhGun, maxMag) && maxMag > 0) {
-            snap.maxMagAmmo = maxMag;
-            g_cachedRh.maxMag = maxMag;
+        if ((nowMs>=g_cachedRh.nextCapacity || snap.ammoInMag>g_cachedRh.maxMag) &&
+            SafeCallIntGetter(patterns::kWeaponGetRawMaxAmmoCountRva,rhGun,maxMag) &&
+            maxMag>0 && maxMag<100000) {
+            g_cachedRh.maxMag=maxMag;
+            g_cachedRh.nextCapacity=nowMs+150;
         }
+        snap.maxMagAmmo=g_cachedRh.maxMag;
         float curHeat = 0, maxHeat = 0;
-        patterns::FieldBlock<patterns::kWeaponMaxChargeOffset, patterns::kWeaponCurChargeOffset + 4> heat(rhGun);
-        if (heat.Get<patterns::kWeaponCurChargeOffset>(curHeat) &&
-            heat.Get<patterns::kWeaponMaxChargeOffset>(maxHeat) &&
+        if (gun.Get<patterns::kWeaponCurChargeOffset>(curHeat) &&
+            gun.Get<patterns::kWeaponMaxChargeOffset>(maxHeat) &&
             std::isfinite(curHeat) && std::isfinite(maxHeat) && maxHeat > 0.01f) {
             snap.weaponHeatOrCharge = std::clamp(curHeat / maxHeat, 0.0f, 1.0f);
         }
     }
 
+    slices.End(SampleSlices::Gun);
     g_sampleStage.store("vigor", std::memory_order_relaxed);
     uint32_t vFlags = 0;
-    patterns::FieldBlock<patterns::kWeaponFireModeOffset, patterns::kWeaponFlagsOffset + 4> vigor(lhVigor);
+    patterns::FieldBlock<patterns::kWeaponFireModeOffset, patterns::kWeaponPreloadLevelOffset + 4> vigor(lhVigor);
     if (vigor.Get<patterns::kWeaponFlagsOffset>(vFlags) &&
         vigor.Get<patterns::kWeaponFireModeOffset>(snap.vigorFireMode)) {
         snap.vigor = g_cachedLh.vigorCat;
@@ -964,7 +1144,7 @@ void SampleGameStateOnGameThread(void* pc, uint64_t nowMs, uint64_t previousMs) 
         uint8_t preloadState = 0;
         int32_t preloadLvl = 0;
         vigor.Get<patterns::kWeaponPreloadStateOffset>(preloadState);
-        patterns::ReadField(lhVigor, patterns::kWeaponPreloadLevelOffset, preloadLvl);
+        vigor.Get<patterns::kWeaponPreloadLevelOffset>(preloadLvl);
         snap.vigorPreloadLevel = capture::PreloadLevel(preloadState, preloadLvl);
         const bool trapArmedNow = IsTrapCapableVigor(snap.vigor) && snap.vigorPreloadLevel > 0;
         if (g_trap.Sample(trapArmedNow)) {
@@ -999,6 +1179,7 @@ void SampleGameStateOnGameThread(void* pc, uint64_t nowMs, uint64_t previousMs) 
         g_trap = {};
     }
 
+    slices.End(SampleSlices::Vigor);
     publish(knownPos ? &pos : nullptr);
 }
 
@@ -1020,15 +1201,19 @@ void __fastcall DetourGetPlayerViewPoint(void* self, void* edx, FVector* outLoc,
     if (!owner && g_gameTid.compare_exchange_strong(owner, tid, std::memory_order_relaxed)) owner = tid;
     if (owner != tid) return;
 
-    if (outLoc && outRot && std::isfinite(outLoc->x) && std::isfinite(outLoc->y) && std::isfinite(outLoc->z)) {
-        g_lastViewLoc = *outLoc;
-        g_lastViewYaw = outRot->yaw;
-        g_hasViewPose = true;
-    }
-    g_viewPointCalls.fetch_add(1, std::memory_order_relaxed);
+    // Single owner, including recursive callbacks. Accumulate rejected
+    // polls locally and publish the counter only at a sample boundary.
+    ++g_pendingViews;
     const uint64_t now = bsi_ds::FeedbackNowMs();
     const uint64_t previous = g_sampleGate.last;
-    if (!g_sampleGate.Begin(now, g_tracking.load(std::memory_order_relaxed))) return;
+    if (!g_sampleGate.Begin(now,g_tracking.load(std::memory_order_relaxed))) return;
+    g_viewPointCalls.fetch_add(g_pendingViews,std::memory_order_relaxed);
+    g_pendingViews=0;
+    g_hasViewPose = outLoc && outRot && std::isfinite(outLoc->x) && std::isfinite(outLoc->y) && std::isfinite(outLoc->z);
+    if (g_hasViewPose) {
+        g_lastViewLoc = *outLoc;
+        g_lastViewYaw = outRot->yaw;
+    }
     g_latchedPc.store(self, std::memory_order_relaxed);
     SampleGameStateOnGameThread(self, now, previous);
     g_sampleStage.store("idle", std::memory_order_relaxed);
@@ -1047,8 +1232,20 @@ void __fastcall DetourPlayFootStepEffects(void* self, void* edx, uint32_t kind, 
     g_origPlayFootStepEffects(self, edx, kind, name, number, arg4, arg5);
     if (!self || !OnGameThread()) return;
     const auto player = g_latchedPawn.load(std::memory_order_relaxed);
-    if (self != player || !exploration::IsGroundStep(static_cast<uint8_t>(kind))) return;
+    if (self != player) return;
     const auto now = bsi_ds::FeedbackNowMs();
+    if (!exploration::IsGroundStep(static_cast<uint8_t>(kind))) {
+        if (!g_life.playing || g_life.pawn != self || !detail::LiveControl(g_sampleGate.last, now)) return;
+        auto landing = g_movement.LandingEffect(kind, now);
+        if (landing.type == GameEventType::None) return; // Takeoff still belongs to DoJump.
+        landing.surface = ResolveFloorSurface(self);
+        landing.inferred = g_movement.previous == 2 || g_movement.previous == 4; // final interval pending
+        PushEvent(landing);
+        if (g_enableDiagnosticTrace.load(std::memory_order_relaxed))
+            log::Info("Trace: Landing kind=%u downSpeed=%.1f impact=%.3f surface=%s",
+                      kind, landing.param2, landing.param1, SurfaceMaterialName(landing.surface));
+        return;
+    }
     g_playerStepEffects.fetch_add(1, std::memory_order_relaxed);
     char socket[64]{};
     const int side = name && patterns::FNameText(static_cast<int32_t>(name), socket, sizeof(socket))
@@ -1064,8 +1261,6 @@ using ResultFn = int32_t(__fastcall*)(void*, void*);
 using WordFn = int32_t(__fastcall*)(void*, void*, int32_t);
 using GrantFn = int32_t(__fastcall*)(void*, void*, const void*, uint32_t, uint32_t, uint32_t, uint32_t);
 VoidThiscallFn g_origCompleted = nullptr;
-using IndexFn = void(__fastcall*)(void*, void*, int32_t);
-IndexFn g_flashIndex = nullptr, g_setIndex = nullptr;
 using PostFn = uint32_t(__cdecl*)(uint32_t, uint32_t, uint32_t, void*, void*, uint32_t, void*, uint32_t);
 PostFn g_post = nullptr;
 WordFn g_origOpen = nullptr, g_origCredit = nullptr, g_origJump = nullptr;
@@ -1083,39 +1278,12 @@ bool LocalController(void* self) {
     return self && OnGameThread() && self == g_latchedPc.load(std::memory_order_relaxed);
 }
 
-float g_menuVolume = -1.f; // protected by g_stateMtx
-std::atomic<uint64_t> g_valueSoundMs{0};
-void MenuSignal(exploration::MenuResult result, uintptr_t list = 0) {
-    const auto now = FeedbackNowMs();
-    std::lock_guard lock(g_stateMtx);
-    if (g_exploration.MenuChanged(g_snapshot, result, now, list)) WakeFeedback();
-    if (result == exploration::MenuResult::Value && !list) g_valueSoundMs.store(now);
-}
-
-template<IndexFn* Original>
-void __fastcall DetourIndex(void* self, void* edx, int32_t requested) {
-    CallbackScope callback;
-    int32_t before = -1, after = -1;
-    const bool check = HooksActive() && requested >= 0 &&
-        patterns::ReadField(self, points::kListIndex, before) && before >= 0;
-    (*Original)(self, edx, requested);
-    if (!check || !HooksActive()) return;
-    if (before == requested && !scene::Fresh(FeedbackNowMs(), g_valueSoundMs.load(), 35)) return;
-    if (!patterns::ReadField(self, points::kListIndex, after) || after != requested) return;
-    if (before == after) {
-        MenuSignal(exploration::MenuResult::Value, reinterpret_cast<uintptr_t>(self));
-        return;
-    }
-    if (!exploration::CommittedRow(before, requested, after)) return;
-    if (g_enableDiagnosticTrace.load(std::memory_order_relaxed))
-        log::Info("Menu: committed row %d -> %d", before, after);
-    MenuSignal(exploration::MenuResult::Row, reinterpret_cast<uintptr_t>(self));
-}
-
 // Only numeric metadata crosses the thread boundary. Never wait on a consumer.
 void PushScene(scene::Signal signal) {
     if (signal.kind == scene::Kind::None) return;
-    signal.ms = FeedbackNowMs();
+    signal.world = g_sceneWorld.load(std::memory_order_acquire);
+    if (!signal.world) return;
+    if (!signal.ms) signal.ms = FeedbackNowMs();
     g_sceneInbox.Push(signal);
     if (signal.kind >= scene::Kind::Water && !signal.stop) WakeFeedback();
 }
@@ -1129,6 +1297,19 @@ struct DamageScope {
     uint8_t region = 0;
 };
 DamageScope* g_damage = nullptr;
+// Bounded identity tokens for correlating a delayed XKilledBy. Never expose
+// a pawn address to the worker. Only synchronous damage supplies a region.
+uint32_t TargetToken(const void* victim) {
+    struct Entry { const void* pawn; uint32_t world, id; };
+    static Entry recent[32]{};
+    static uint32_t serial = 0;
+    if (!victim) return 0;
+    for (const auto& entry : recent)
+        if (entry.pawn == victim && entry.world == g_worldEpoch) return entry.id;
+    const uint32_t id = ++serial;
+    recent[id % std::size(recent)] = {victim,g_worldEpoch,id};
+    return id;
+}
 using DamageFn = uint32_t(__fastcall*)(void*, void*, uint32_t, uint32_t, const void*);
 using KilledFn = void(__fastcall*)(void*, void*, const void*);
 using TearFn = void(__fastcall*)(void*, void*, void*, uint32_t, uint32_t, uint32_t);
@@ -1158,7 +1339,12 @@ uint32_t __fastcall SceneDamage(void* self, void* edx, uint32_t a, uint32_t b, c
     g_damage = outer;
     if (generation == g_life.generation && ObserveWorld() && (damage.localHit || damage.localKill)) {
         const auto kind = scene::HitResult(damage.localHit, damage.localKill, damage.region);
-        if (!damage.melee || damage.localKill) PushScene({kind});
+        if (!damage.melee || damage.localKill) {
+            scene::Signal signal{kind};
+            signal.target = TargetToken(damage.victim);
+            signal.action = g_meleeAction ? g_meleeAction : ++g_actionSerial;
+            PushScene(signal);
+        }
     }
     return result;
 }
@@ -1188,7 +1374,11 @@ void __fastcall SceneKilled(void* self, void* edx, const void* instigator) {
     g_killedFn(self, edx, instigator);
     if (!local || !ObserveWorld() || generation != g_life.generation) return;
     if (g_damage && g_damage->victim == self) g_damage->localKill = true;
-    else PushScene({scene::Kind::Kill});
+    else {
+        scene::Signal kill{scene::Kind::Kill};
+        kill.target = TargetToken(self);
+        PushScene(kill);
+    }
 }
 
 void __fastcall SceneTear(void* self, void* edx, void* actor, uint32_t success,
@@ -1202,7 +1392,7 @@ void __fastcall SceneTear(void* self, void* edx, void* actor, uint32_t success,
 void __fastcall ScenePick(void* self, void* edx, uint32_t result) {
     CallbackScope scope;
     g_pickFn(self, edx, result);
-    if (ObserveWorld() && g_life.pawn)
+    if (self && ObserveWorld() && g_life.pawn && g_family==proof::Family::DLCC && result<=2)
         PushScene({scene::PickResult(static_cast<uint8_t>(result))});
 }
 
@@ -1212,7 +1402,7 @@ void __fastcall SceneActivate(void* self, void* edx, uint32_t a, uint32_t b) {
     if (g_weatherCapture.load(std::memory_order_relaxed) && OnGameThread()) {
         const bool trace = g_enableDiagnosticTrace.load(std::memory_order_relaxed);
         const auto start = trace ? FeedbackNowUs() : 0;
-        g_weather.Activate(self);
+        g_weather.Activate(self,nullptr,0,FeedbackNowMs());
         if (trace) {
             ++g_particleCalls;
             g_particleUs.fetch_add(uint32_t(FeedbackNowUs()-start), std::memory_order_relaxed);
@@ -1247,28 +1437,50 @@ void (__cdecl* g_stopAll)(uint32_t) = nullptr;
 uint32_t (__cdecl* g_unregister)(uint32_t) = nullptr;
 uint32_t (__cdecl* g_actionOnEvent)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = nullptr;
 
+// Reserve time/order before entering Wwise. A blocked original may return
+// after unregister, a load, or a device switch. No lock or queue slot is held.
+struct SceneTicket {
+    uint32_t world = 0, revision = 0, sequence = 0;
+    uint64_t ms = 0;
+    explicit SceneTicket(bool known = true) {
+        if (!known || !g_sceneCapture.load(std::memory_order_relaxed)) return;
+        revision = g_captureRevision.load(std::memory_order_acquire);
+        world = g_sceneWorld.load(std::memory_order_acquire);
+        if (world) {
+            ms = FeedbackNowMs();
+            sequence = g_sceneInbox.Issue();
+        }
+    }
+    void Send(scene::Signal signal) const {
+        if (!world || signal.kind == scene::Kind::None ||
+            world != g_sceneWorld.load(std::memory_order_acquire) ||
+            revision != g_captureRevision.load(std::memory_order_acquire)) return;
+        signal.ms = ms;
+        signal.world = world;
+        signal.sequence = sequence;
+        g_sceneInbox.Push(signal);
+        if (signal.kind >= scene::Kind::Water && !signal.stop) WakeFeedback();
+    }
+};
+
 uint32_t __cdecl SceneParameter(uint32_t id, float value, uint32_t obj, uint32_t ms, uint32_t curve) {
     CallbackScope scope;
+    const auto kind = scene::Parameter(id);
+    SceneTicket ticket(kind != scene::Kind::None);
     const auto result = g_parameter(id, value, obj, ms, curve);
-    if (result == 1 && id == 4179668880u && obj == scene::globalObject &&
-        std::isfinite(value) && value >= 0 && value <= 1 && HooksActive()) {
-        std::lock_guard lock(g_stateMtx);
-        const int sign = g_menuVolume < 0 ? 0 : (value > g_menuVolume) - (value < g_menuVolume);
-        g_exploration.ValueSample(sign, FeedbackNowMs());
-        g_menuVolume = value;
-    }
-    if (result == 1 && g_sceneCapture.load(std::memory_order_relaxed))
-        PushScene({scene::Parameter(id), obj, 0, 0, value});
+    if (result == 1 && ticket.world)
+        ticket.Send({kind, obj, 0, 0, value});
     return result;
 }
 
 uint32_t __cdecl ScenePosition(uint32_t obj, const FVector* position, uint32_t mask) {
     CallbackScope scope;
+    SceneTicket ticket;
     const auto result = g_position(obj, position, mask);
-    if (result == 1 && position && g_sceneCapture.load(std::memory_order_relaxed)) {
+    if (result == 1 && position && ticket.world) {
         const bool trace = g_enableDiagnosticTrace.load(std::memory_order_relaxed);
         const auto start = trace ? FeedbackNowUs() : 0;
-        PushScene({scene::Kind::Position, obj, 0, 0, position->x, position->y, position->z});
+        ticket.Send({scene::Kind::Position, obj, 0, 0, position->x, position->y, position->z});
         if (trace) {
             ++g_spatialCalls;
             g_spatialUs.fetch_add(uint32_t(FeedbackNowUs()-start), std::memory_order_relaxed);
@@ -1279,61 +1491,67 @@ uint32_t __cdecl ScenePosition(uint32_t obj, const FVector* position, uint32_t m
 
 uint32_t __cdecl SceneObstruction(uint32_t obj, uint32_t listener, float obstruction, float occlusion) {
     CallbackScope scope;
+    SceneTicket ticket;
     const auto result = g_obstruction(obj, listener, obstruction, occlusion);
-    if (result == 1 && !listener && g_sceneCapture.load(std::memory_order_relaxed))
-        PushScene({scene::Kind::Obstruction, obj, 0, 0, obstruction, occlusion});
+    if (result == 1 && !listener && ticket.world)
+        ticket.Send({scene::Kind::Obstruction, obj, 0, 0, obstruction, occlusion});
     return result;
 }
 
 void __cdecl SceneStopPlaying(uint32_t instance, uint32_t ms, uint32_t curve) {
     CallbackScope scope;
+    SceneTicket ticket;
     g_stopPlaying(instance, ms, curve);
-    if (instance && g_sceneCapture.load(std::memory_order_relaxed))
-        PushScene({scene::Kind::StopInstance, 0, instance});
+    if (instance && ticket.world)
+        ticket.Send({scene::Kind::StopInstance, 0, instance});
 }
 
 void __cdecl SceneStopAll(uint32_t obj) {
     CallbackScope scope;
+    SceneTicket ticket;
     g_stopAll(obj);
-    if (g_sceneCapture.load(std::memory_order_relaxed)) PushScene({scene::Kind::StopObject, obj});
+    if (ticket.world) ticket.Send({scene::Kind::StopObject, obj});
 }
 
 uint32_t __cdecl SceneUnregister(uint32_t obj) {
     CallbackScope scope;
+    SceneTicket ticket;
     const auto result = g_unregister(obj);
-    if (result == 1 && g_sceneCapture.load(std::memory_order_relaxed))
-        PushScene({scene::Kind::StopObject, obj});
+    if (result == 1 && ticket.world)
+        ticket.Send({scene::Kind::StopObject, obj});
     return result;
 }
 
 uint32_t __cdecl SceneAction(uint32_t id, uint32_t op, uint32_t obj, uint32_t ms,
                              uint32_t curve, uint32_t instance) {
     CallbackScope scope;
+    SceneTicket ticket;
     const auto result = g_actionOnEvent(id, op, obj, ms, curve, instance);
     // Only stop (0) and pause (1) retire known sources. A resume alone
     // cannot authorise a new effect after a scene transition.
-    if (result == 1 && op <= 1 && g_sceneCapture.load(std::memory_order_relaxed)) {
+    if (result == 1 && op <= 1 && ticket.world) {
         auto signal = scene::Posted(id, obj, instance ? instance : 1);
         if (signal.kind != scene::Kind::None && !signal.stop) {
             signal.stop = true;
             signal.instance = instance;
-            PushScene(signal);
+            ticket.Send(signal);
         }
     }
     return result;
 }
 
-uint32_t __cdecl DetourMenuPost(uint32_t id, uint32_t object, uint32_t flags, void* callback,
+uint32_t __cdecl ScenePost(uint32_t id, uint32_t object, uint32_t flags, void* callback,
                               void* cookie, uint32_t count, void* sources, uint32_t playing) {
     CallbackScope scope;
+    if (!g_sceneCapture.load(std::memory_order_relaxed))
+        return g_post(id,object,flags,callback,cookie,count,sources,playing);
+    const auto known = scene::Posted(id, object, 1);
+    SceneTicket ticket(known.kind != scene::Kind::None);
     const auto posted = g_post(id, object, flags, callback, cookie, count, sources, playing);
-    if (posted && g_sceneCapture.load(std::memory_order_relaxed))
-        PushScene(scene::Posted(id, object, posted));
-    const auto signal = exploration::PostedMenuResult(id);
-    if (posted && signal != exploration::MenuResult::None && HooksActive()) {
-        if (g_enableDiagnosticTrace.load(std::memory_order_relaxed))
-            log::Info("Menu: accepted result id=%u", id);
-        MenuSignal(signal);
+    if (posted && ticket.world) {
+        auto actual = known;
+        if (!actual.stop) actual.instance = posted;
+        ticket.Send(actual);
     }
     return posted;
 }
@@ -1614,14 +1832,19 @@ UintThiscallFn g_origMeleeExec = nullptr;
 
 uint32_t __fastcall DetourMeleeExec(void* self, void* edx) {
     CallbackScope callback;
+    if (!LocalController(self) || !g_life.playing) return g_origMeleeExec(self,edx);
+    const auto generation = g_life.generation;
+    const auto previous = g_meleeAction;
+    if (!previous) g_meleeAction = ++g_actionSerial;
     const uint32_t r = g_origMeleeExec ? g_origMeleeExec(self, edx) : 0;
-    if (r != 0 && OnGameThread() && g_life.playing && self == g_latchedPc.load(std::memory_order_relaxed)) {
+    if (r != 0 && generation == g_life.generation && LocalController(self)) {
         g_meleeEvents.fetch_add(1, std::memory_order_relaxed);
         GameEvent ev{};
         ev.type = GameEventType::MeleeExecution;
         ev.timestampMs = bsi_ds::FeedbackNowMs();
         PushEvent(ev);
     }
+    g_meleeAction = previous;
     return r;
 }
 
@@ -1630,9 +1853,12 @@ VoidThiscallFn g_origRtsDestroyed = nullptr;
 
 void __fastcall DetourRtsDestroyed(void* self, void* edx) {
     CallbackScope callback;
+    const bool local = EquippedHand(self) == Hand::Vigor &&
+        g_cachedLh.vigorCat == VigorCategory::ReturnToSender;
+    const auto hand = local ? g_cachedLh.id.generation : 0;
     if (g_origRtsDestroyed) g_origRtsDestroyed(self, edx);
-    if (!IsPlayerWeapon(self)) return;
-    if (self == g_cachedLh.id.object) g_hold.End();
+    if (!local || !OnGameThread() || self != g_cachedLh.id.object || hand != g_cachedLh.id.generation) return;
+    g_hold.End();
     GameEvent ev{};
     ev.type = GameEventType::VigorShieldRelease;
     ev.timestampMs = bsi_ds::FeedbackNowMs();
@@ -1988,7 +2214,21 @@ bool TrySupplyBridgedState(DWORD userIndex, XINPUT_STATE* st, DWORD* result) {
 void ObserveGetState(DWORD userIndex, const XINPUT_STATE* st, DWORD result, bool bridged) {
     g_xinputGetCalls.fetch_add(1, std::memory_order_relaxed);
     if (userIndex != 0) return;
+    if (result == ERROR_SUCCESS && st && OnGameThread() && g_menuPresent.load(std::memory_order_relaxed))
+        ObserveMenuView(g_latchedPc.load(std::memory_order_relaxed), FeedbackNowMs());
     std::lock_guard<std::mutex> lock(g_stateMtx);
+    const auto now = FeedbackNowMs();
+    const auto source = (result != ERROR_SUCCESS || !st) ? PadSource::Missing :
+        bridged ? PadSource::Bridge : PadSource::Native;
+    if (g_playerInput.ChangedSource(source,now)) {
+        ++g_inputEpoch;
+        g_requireViewAfter = now;
+        g_eventQueue.Clear();
+        g_gameMotorActive = false;
+        g_sceneRumble = {};
+        g_interactions = {};
+        g_exploration = {};
+    }
     if (result != ERROR_SUCCESS || !st) {
         g_missingReads.fetch_add(1, std::memory_order_relaxed);
         g_lastInputError.store(result, std::memory_order_relaxed);
@@ -2021,19 +2261,21 @@ bool ObserveAndFilterSetState(DWORD userIndex, const XINPUT_VIBRATION* vib) {
     const uint64_t now = bsi_ds::FeedbackNowMs();
     {
         std::lock_guard<std::mutex> lock(g_stateMtx);
-        if (!detail::IsFresh(g_playerInput.timestampMs, now) ||
+        if (!detail::LiveControl(g_playerInput.timestampMs, now) ||
             !detail::OwnsInput(g_playerInput.source, g_nativeSlotIsDualSense.load(std::memory_order_relaxed)))
             return false;
         const auto readyMs = g_outputReadyMs.load(std::memory_order_acquire);
         if (!detail::CanHandleRumble(HooksActive(), readyMs, g_snapshot, now)) {
-            if (HooksActive() && detail::IsFresh(readyMs, now) && g_sceneAudioReady.load() &&
+            if (HooksActive() && detail::LiveControl(readyMs, now) && g_sceneAudioReady.load() &&
                 g_translateAmbientRumble.load(std::memory_order_relaxed) &&
                 g_sceneRumble.Record(g_snapshot, g_playerInput.source, now, vib->wLeftMotorSpeed, vib->wRightMotorSpeed) &&
                 (vib->wLeftMotorSpeed || vib->wRightMotorSpeed))
                 g_translatedRumble.fetch_add(1, std::memory_order_relaxed);
             return false; // Never swallow the game's own call outside normal gameplay.
         }
-        if (g_translateAmbientRumble.load(std::memory_order_relaxed)) {
+        // With native passthrough the virtual player already owns this motor report.
+        if (g_translateAmbientRumble.load(std::memory_order_relaxed) &&
+            (g_playerInput.source == PadSource::Bridge || g_suppressVanillaRumble.load())) {
             // Store levels, never independent hits. A stop supersedes a waiting
             // level from the same input poll, even before the next worker tick.
             const bool moving = (vib->wLeftMotorSpeed || vib->wRightMotorSpeed);
@@ -2041,7 +2283,7 @@ bool ObserveAndFilterSetState(DWORD userIndex, const XINPUT_VIBRATION* vib) {
                 GameEvent ev{moving ? GameEventType::VanillaRumbleAmbient : GameEventType::AmbientStop, now};
                 ev.param1 = static_cast<float>(vib->wLeftMotorSpeed) / 65535.0f;
                 ev.param2 = static_cast<float>(vib->wRightMotorSpeed) / 65535.0f;
-                g_eventQueue.Push(ev);
+                EnqueueLocked(ev,g_snapshot);
                 if (!moving) WakeFeedback();
                 if (moving) g_translatedRumble.fetch_add(1, std::memory_order_relaxed);
             }
@@ -2356,51 +2598,44 @@ bool Install(const ModConfig& cfg) {
         if (g_staticMeleeReady) log::Info("Static startup melee hit/miss hooks ready (zero mid-frame suspend).");
     }
 
-    // Optional. The displacement estimator stays available if verification fails.
-    g_footstepHook = SafeHookRva("AXPawn::PlayFootStepEffects", patterns::kPawnFootstepRva,
+    // Optional. A missing hook leaves footsteps and landings silent.
+    SafeHookRva("AXPawn::PlayFootStepEffects", patterns::kPawnFootstepRva,
         patterns::kPawnFootstepStart, "xxxxxxxxxxxxxxxxxxx", sizeof(patterns::kPawnFootstepStart), 20,
         reinterpret_cast<void*>(&DetourPlayFootStepEffects), reinterpret_cast<void**>(&g_origPlayFootStepEffects),
         patterns::kPawnFootstepBytes);
 
     auto observe = []<typename Fn>(const points::Point& p, Fn detour, Fn& original) {
         const auto len = std::strlen(p.mask);
-        if (len <= sizeof(p.start))
+        return len <= sizeof(p.start) &&
             SafeHookRva(p.name, p.rva, p.start, p.mask, len, p.stackBytes,
                         reinterpret_cast<void*>(detour), reinterpret_cast<void**>(&original), p.scanBytes);
     };
-    observe(points::FlashIndex, &DetourIndex<&g_flashIndex>, g_flashIndex);
-    observe(points::SetIndex, &DetourIndex<&g_setIndex>, g_setIndex);
-    const int beforePost = g_installedCount;
-    observe(points::AudioPost, &DetourMenuPost, g_post);
-    const int afterPost = g_installedCount;
-    if (g_staticMeleeReady || cfg.enableSceneHaptics)
-        observe(points::EnemyHit, &SceneEnemyHit, g_hitFn);
-    if (g_installedCount == afterPost + 1)
-        observe(points::Damage, &SceneDamage, g_damageFn);
-    const int beforeParameter = g_installedCount;
-    if (cfg.enableMenuHaptics || cfg.enableSceneHaptics)
-        observe(points::Parameter, &SceneParameter, g_parameter);
+    const bool post = cfg.enableSceneHaptics && observe(points::AudioPost, &ScenePost, g_post);
+    const bool hit = (g_staticMeleeReady || cfg.enableSceneHaptics) &&
+                     observe(points::EnemyHit, &SceneEnemyHit, g_hitFn);
+    const bool damage = hit && observe(points::Damage, &SceneDamage, g_damageFn);
     if (cfg.enableSceneHaptics) {
-        const int initial = g_installedCount;
-        observe(points::Position, &ScenePosition, g_position);
-        observe(points::Occlusion, &SceneObstruction, g_obstruction);
-        observe(points::StopPlaying, &SceneStopPlaying, g_stopPlaying);
-        observe(points::StopAll, &SceneStopAll, g_stopAll);
-        observe(points::Unregister, &SceneUnregister, g_unregister);
-        observe(points::ActionOnEvent, &SceneAction, g_actionOnEvent);
-        g_sceneInstalled = afterPost == beforePost + 1 && initial == beforeParameter+1 &&
-                           g_installedCount == initial + 6;
+        const bool parameter = observe(points::Parameter, &SceneParameter, g_parameter);
+        const bool position = observe(points::Position, &ScenePosition, g_position);
+        const bool obstruction = observe(points::Occlusion, &SceneObstruction, g_obstruction);
+        const bool stop = observe(points::StopPlaying, &SceneStopPlaying, g_stopPlaying);
+        const bool all = observe(points::StopAll, &SceneStopAll, g_stopAll);
+        const bool unregister = observe(points::Unregister, &SceneUnregister, g_unregister);
+        const bool action = observe(points::ActionOnEvent, &SceneAction, g_actionOnEvent);
+        g_sceneInstalled = post && parameter && position && obstruction && stop && all && unregister && action;
+        log::Info("SceneHooks: core=%d post=%d parameter=%d position=%d obstruction=%d stop=%d "
+                  "stopAll=%d unregister=%d action=%d",g_sceneInstalled,post,parameter,position,
+                  obstruction,stop,all,unregister,action);
         if (g_sceneInstalled) {
-            observe(points::Killed, &SceneKilled, g_killedFn);
-            observe(points::Tear, &SceneTear, g_tearFn);
-            observe(points::PickResult, &ScenePick, g_pickFn);
-            observe(points::Preload, &ScenePreload, g_preloadFn);
-            const int beforeWeather = g_installedCount;
-            observe(points::Deactivate, &SceneDeactivate, g_deactivateFn);
-            if (g_installedCount == beforeWeather + 1)
-                observe(points::Activate, &SceneActivate, g_activateFn);
-        }
-        if (!g_sceneInstalled) log::Error("Scene capture unavailable: incomplete signal or stop coverage.");
+            const bool kill = observe(points::Killed, &SceneKilled, g_killedFn);
+            const bool tear = observe(points::Tear, &SceneTear, g_tearFn);
+            const bool pick = observe(points::PickResult, &ScenePick, g_pickFn);
+            const bool preload = observe(points::Preload, &ScenePreload, g_preloadFn);
+            const bool deactivate = observe(points::Deactivate, &SceneDeactivate, g_deactivateFn);
+            g_weatherHooks = deactivate && observe(points::Activate, &SceneActivate, g_activateFn);
+            log::Info("SceneHooks: damage=%d hit=%d kill=%d tear=%d pick=%d preload=%d weather=%d",
+                      damage,hit,kill,tear,pick,preload,g_weatherHooks);
+        } else log::Error("Scene capture unavailable: incomplete signal or stop coverage.");
     }
     observe(points::Completed, &DetourCompleted, g_origCompleted);
     observe(points::Open, &DetourOpen, g_origOpen);
@@ -2489,6 +2724,9 @@ void Uninstall() {
     g_feedbackWake = nullptr;
     g_tracking.store(false);
     g_sceneInstalled = false;
+    g_collectingWeather = g_weatherHooks = g_probing = false;
+    g_family = {};
+    g_reader = {};
     g_weather = {};
     g_sources = {};
     g_damage = nullptr;
@@ -2505,12 +2743,18 @@ void Uninstall() {
     g_latchedPawn.store(nullptr);
     g_life = {};
     g_sampleGate = {};
+    g_pendingViews = 0;
     g_pcClass = g_pawnClass = g_meterClass = {};
     g_pcScan = g_pawnScan = g_meterScan = {};
-    g_wasLoading = false;
+    g_fnMoveIgnoredIdx = g_fnLookIgnoredIdx = -1;
+    g_inputCursor = 0;
+    g_nextInputScan = 0;
+    g_wasLoading = g_wasAlive = false;
+    g_sceneWorld.store(0);
     g_worldEpoch = 0;
-    g_menuVolume = -1.f;
-    g_valueSoundMs.store(0);
+    g_menuReader = {};
+    g_menuPresent.store(false);
+    g_menuCapture.store(false);
     g_staticMeleeReady = false;
     g_meleeObject = nullptr;
     ResetPerPawnTransientState();
@@ -2544,19 +2788,31 @@ void WaitForFeedback(uint32_t timeoutMs) {
     if (!g_feedbackWake || WaitForSingleObject(g_feedbackWake, timeoutMs) == WAIT_FAILED) Sleep(timeoutMs);
 }
 
-bool DrainScene(scene::Batch& batch, scene::View& view) {
+bool DrainScene(scene::Batch& batch) {
     batch.Clear();
     if (!g_sceneInstalled) return false;
-    {
-        std::lock_guard lock(g_stateMtx);
-        view = g_sceneView;
-    }
     g_sceneInbox.Drain(batch);
     return true;
 }
 
-void SetRuntimeFlags(const ModConfig& cfg, bool dualSenseActive, bool sceneAudioReady, bool fourChannel) {
-    g_enabled.store(cfg.enabled, std::memory_order_relaxed);
+void SetRuntimeFlags(const ModConfig& cfg, bool dualSenseActive, bool sceneAudioReady, bool fourChannel,
+                     bool foreground, bool newRoute) {
+    const bool enabled = cfg.enabled && foreground;
+    if (g_enabled.exchange(enabled) != enabled) {
+        std::lock_guard lock(g_stateMtx);
+        g_tracking.store(false);
+        ++g_inputEpoch;
+        g_requireViewAfter = FeedbackNowMs();
+        g_playerInput = {};
+        g_eventQueue.Clear();
+        g_exploration = {};
+        g_interactions = {};
+        g_sceneRumble = {};
+        g_gameMotorActive = false;
+    }
+    g_waveCapture.store(enabled && dualSenseActive && cfg.enableHaptics && cfg.translateAmbientRumble &&
+                        cfg.ambientHapticsGain>0 && cfg.masterIntensity*cfg.hapticsIntensity>.01f,
+                        std::memory_order_relaxed);
     g_sceneAudioReady.store(sceneAudioReady && cfg.enabled && cfg.enableHaptics && cfg.translateAmbientRumble);
     if (!HooksActive()) return;
     g_nativeSlotIsDualSense.store(cfg.nativeSlotIsDualSense, std::memory_order_relaxed);
@@ -2566,10 +2822,17 @@ void SetRuntimeFlags(const ModConfig& cfg, bool dualSenseActive, bool sceneAudio
     g_enablePsButtonIcons.store(cfg.enablePsButtonIcons, std::memory_order_relaxed);
     g_enableDiagnosticTrace.store(cfg.enableDiagnosticTrace || cfg.logLevel >= 3, std::memory_order_relaxed);
     const bool tracing = cfg.enableDiagnosticTrace || cfg.logLevel >= 3;
-    const bool collect = g_sceneInstalled && cfg.enabled && cfg.enableHaptics && cfg.enableSceneHaptics &&
+    const bool ui = foreground && cfg.enabled && cfg.enableHaptics && cfg.enableMenuHaptics && cfg.menuHapticsGain > 0 &&
+        cfg.masterIntensity * cfg.hapticsIntensity > .01f && (fourChannel || tracing);
+    if (g_menuCapture.exchange(ui) && !ui) {
+        std::lock_guard lock(g_stateMtx);
+        g_exploration = {};
+    }
+    const bool collect = foreground && g_sceneInstalled && cfg.enabled && cfg.enableHaptics && cfg.enableSceneHaptics &&
         (tracing || (fourChannel && cfg.sceneHapticsGain > 0 && cfg.masterIntensity * cfg.hapticsIntensity > .01f));
-    g_sceneCapture.store(collect);
-    g_weatherCapture.store(collect && (tracing || (cfg.enableRainHaptics && cfg.rainHapticsGain > 0)));
+    if (g_sceneCapture.exchange(collect) != collect || newRoute)
+        g_captureRevision.fetch_add(1,std::memory_order_release);
+    g_weatherCapture.store(collect); // includes spatial bursts independently of rain gain
 
     const bool prevBridge = g_inputBridgeEnabled.exchange(cfg.enableDualSenseXInputBridge, std::memory_order_relaxed);
     if (cfg.enableDualSenseXInputBridge) {
@@ -2586,13 +2849,17 @@ void SetRuntimeFlags(const ModConfig& cfg, bool dualSenseActive, bool sceneAudio
 PadSource ConsumeStateAndEvents(GameStateSnapshot& outSnapshot,
                            std::vector<GameEvent>& outEvents,
                            uint64_t nowMs,
-                           bool* menuActive) {
+                           bool* menuActive, scene::View* view, uint64_t* nextInteraction) {
     outEvents.clear();
     exploration::Batch extra{};
     PadSource source = PadSource::Missing;
+    uint64_t requireView = 0;
     {
         std::lock_guard<std::mutex> lock(g_stateMtx);
         outSnapshot = g_snapshot;
+        outSnapshot.inputEpoch = g_inputEpoch;
+        if (view) *view = g_sceneView;
+        requireView = g_requireViewAfter;
         const bool fresh = g_playerInput.Apply(outSnapshot, nowMs);
         g_eventQueue.Drain(outEvents);
         if (fresh) source = g_playerInput.source;
@@ -2607,6 +2874,7 @@ PadSource ConsumeStateAndEvents(GameStateSnapshot& outSnapshot,
             const auto action = g_interactions.Take(nowMs, outSnapshot.waitingForCatch);
             if (action.type != GameEventType::None) outEvents.push_back(action);
         } else g_interactions = {};
+        if (nextInteraction) *nextInteraction=g_interactions.Deadline(outSnapshot.waitingForCatch);
         extra = g_exploration.Take(outSnapshot, source, g_nativeSlotIsDualSense.load(std::memory_order_relaxed), nowMs);
         const auto scene = g_sceneRumble.Take(outSnapshot, source, nowMs);
         if (scene.type != GameEventType::None && g_sceneAudioReady.load()) {
@@ -2615,13 +2883,15 @@ PadSource ConsumeStateAndEvents(GameStateSnapshot& outSnapshot,
         }
     }
 
-    // Watchdog: if GetPlayerViewPoint has been silent > 700ms, the game is paused / alt-tabbed / loading!
-    // (700ms avoids false trigger resets during brief UE3 zone-streaming hitches)
+    // A frozen menu may still be sampled by the game-thread input callback.
     const bool active = HooksActive();
-    if (!active || !detail::IsFresh(outSnapshot.timestampMs, nowMs)) {
+    if (!active || !detail::LiveControl(outSnapshot.timestampMs, nowMs) ||
+        (requireView && outSnapshot.timestampMs < requireView && !extra.menuActive)) {
         const uint32_t pauseEpoch = active && extra.menuActive && outSnapshot.paused &&
             outSnapshot.playerAlive && !outSnapshot.inLoading ? outSnapshot.worldEpoch : 0;
+        const auto inputEpoch = outSnapshot.inputEpoch;
         outSnapshot = {};
+        outSnapshot.inputEpoch = inputEpoch;
         // A confirmed pause may freeze the view clock. Keep only the world
         // identity so the worker can retire loops without reviving gameplay.
         outSnapshot.worldEpoch = pauseEpoch;
@@ -2633,7 +2903,28 @@ PadSource ConsumeStateAndEvents(GameStateSnapshot& outSnapshot,
     return source;
 }
 
+void DrainProof(bool enabled) {
+    const auto dropped = g_proof.Drain([&](const proof::Record& r) {
+        if (enabled)
+            log::Info("SourceProof: ms=%llu world=%u family=%s topic=%s state=%s owner=%s reason=%s "
+                      "data=%d,%d,%d,%d,%d,%d", r.ms,r.world,proof::Name(r.family),proof::Name(r.topic),
+                      r.state,r.owner,r.reason,r.data[0],r.data[1],r.data[2],r.data[3],r.data[4],r.data[5]);
+    });
+    if (enabled && dropped) log::Info("ProofDrops: records=%u",dropped);
+}
+
 void LogSamplingCost() {
+    if (g_enableDiagnosticTrace.load(std::memory_order_relaxed))
+        log::Info("ContactFilter: landingEcho=%u landingCooldown=%u stepRepeat=%u stepStale=%u stepMotion=%u "
+                  "stepAir=%u stepContact=%u gate=%u group=%u cooldown=%u late=%u combat=%u menuMerged=%u resume=%u tab=%u",
+                  filters.landingEcho.load(),filters.landingCooldown.load(),filters.stepRepeat.load(),
+                  filters.stepStale.load(),filters.stepMotion.load(),filters.stepAir.load(),filters.stepContact.load(),
+                  filters.interactionGate.load(),filters.interactionGroup.load(),filters.interactionCooldown.load(),
+                  filters.interactionLate.load(),filters.interactionCombat.load(),filters.menuMerged.load(),
+                  filters.menuResume.load(),filters.menuTab.load());
+    if (g_enableDiagnosticTrace.load(std::memory_order_relaxed))
+        log::Info("MenuProof: reads=%u page=%u row=%u value=%u",g_menuReads.exchange(0),
+                  g_menuPages.exchange(0),g_menuRows.exchange(0),g_menuValues.exchange(0));
     if (g_enableDiagnosticTrace.load(std::memory_order_relaxed) && g_sceneInstalled)
         log::Info("SceneCost: activations=%u activationTotalUs=%u positions=%u positionTotalUs=%u",
                   g_particleCalls.exchange(0), g_particleUs.exchange(0), g_spatialCalls.exchange(0),
@@ -2641,13 +2932,26 @@ void LogSamplingCost() {
     std::array<uint32_t, 4096> copy;
     size_t count;
     uint32_t skipped, detailed;
+    SampleProfile profile;
     {
         std::lock_guard lock(g_stateMtx);
+        profile = g_sampleProfile;
+        g_sampleProfile = {};
         count = g_costCount;
         std::copy_n(g_sampleCosts.begin(), count, copy.begin());
         skipped = g_costSkipped;
         detailed = g_detailedCount;
         g_costCount = g_costSkipped = g_detailedCount = 0;
+    }
+    if (profile.count) {
+        const auto& w=profile.worst.us;
+        const auto& a=profile.sums;
+        log::Info("SampleStages: n=%u deadline=%u waveBudget=%u maxUs=%u "
+                  "worst=%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u "
+                  "total=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu",
+                  profile.count,profile.exhausted,g_proof.BudgetMisses(),profile.peak,
+                  w[0],w[1],w[2],w[3],w[4],w[5],w[6],w[7],w[8],w[9],w[10],w[11],
+                  a[0],a[1],a[2],a[3],a[4],a[5],a[6],a[7],a[8],a[9],a[10],a[11]);
     }
     if (!count) return;
     std::sort(copy.begin(), copy.begin() + count);

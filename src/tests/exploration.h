@@ -6,7 +6,7 @@ void TestExploration() {
     namespace ex = bsi_ds::hooks::exploration;
     using Source = hooks::PadSource;
     using E = GameEventType;
-    g_currentSuite = "Menu input and displacement-based footsteps";
+    g_currentSuite = "Menu input and contact-only footsteps";
     std::printf("[SUITE] %s\n", g_currentSuite.c_str());
 
     GameStateSnapshot s{};
@@ -20,247 +20,213 @@ void TestExploration() {
     };
     auto take = [&](uint64_t now) { return input.Take(s, source, nativeAssigned, now); };
 
-    constexpr uint16_t up = 1, down = 2, a = 0x1000, b = 0x2000;
-    CHECK(ex::MenuFor(s) == ex::Menu::None); // Startup defaults are not evidence of a menu.
-    s.timestampMs = 1000;
-    CHECK(ex::MenuFor(s) == ex::Menu::FrontEnd);
-    poll(1000, a);
-    poll(1100, a); // Held through entry.
-    CHECK(take(1100).event.type == E::None);
-    poll(1110, 0);
-    poll(1120, a);
-    poll(1121, 0); // Very short press, before the worker wakes up.
-    CHECK(take(1122).event.type == E::None);
-    CHECK(!input.MenuChanged(s, ex::MenuResult::Back, 1123));
-    CHECK(input.MenuChanged(s, ex::MenuResult::Confirm, 1124));
-    CHECK(!input.MenuChanged(s, ex::MenuResult::Confirm, 1125));
-    const auto first = take(1127);
-    CHECK(first.menuActive && first.event.type == E::MenuConfirm && first.event.timestampMs == 1124);
-    CHECK(take(1128).event.type == E::None);
-    poll(1130, a); // Contact bounce.
-    CHECK(take(1131).event.type == E::None);
-    poll(1200, 0);
-    poll(1210, b);
-    CHECK(input.MenuChanged(s, ex::MenuResult::Back, 1211));
-    CHECK(take(1211).event.type == E::MenuBack);
-    for (uint64_t t = 1220; t <= 2000; t += 10) poll(t, b);
-    CHECK(take(2000).event.type == E::None);
-    poll(2001, 0);
-    poll(2010, up);
-    const auto pausedView = take(2011);
-    CHECK(pausedView.menuActive && pausedView.event.type == E::None);
-    CHECK(input.MenuChanged(s, ex::MenuResult::Row, 2012));
-    CHECK(take(2012).event.type == E::MenuNavigate);
-    // Holding against a boundary never repeats on a timer. Later actual
-    // changes, including wrap-around and skipping a disabled row, each count once.
-    for (uint64_t t = 2013; t <= 5210; ++t) {
-        poll(t, up);
-        CHECK(take(t).event.type == E::None);
-    }
-    CHECK(!ex::CommittedRow(-1, 0, 0) && !ex::CommittedRow(1, 1, 1));
-    CHECK(!ex::CommittedRow(1, 2, 1) && !ex::CommittedRow(0, -1, -1));
-    CHECK(ex::CommittedRow(0, 4, 4) && ex::CommittedRow(4, 2, 2));
-    CHECK(input.MenuChanged(s, ex::MenuResult::Row, 5210));
-    CHECK(take(5210).event.type == E::MenuNavigate);
-    poll(5220, down);
-    CHECK(!input.MenuChanged(s, ex::MenuResult::Row, 5221));
-    CHECK(take(5221).event.type == E::None);
-    poll(5270, 0x0008);
-    CHECK(!input.MenuChanged(s, ex::MenuResult::Row, 5271));
-    CHECK(take(5271).event.type == E::None);
-    CHECK(!input.MenuChanged(s, ex::PostedMenuResult(2972300756u), 5272));
-    CHECK(take(5272).event.type == E::None); // A successful post alone is insufficient.
-    CHECK(input.MenuChanged(s, ex::MenuResult::Value, 5273, 24));
-    CHECK(take(5273).event.type == E::MenuNavigate);
-    CHECK(!input.MenuChanged(s, ex::PostedMenuResult(2972300756u), 5274));
-    CHECK(!input.MenuChanged(s, ex::MenuResult::Value, 5275, 24));
-    CHECK(ex::PostedMenuResult(3099526874u) == ex::MenuResult::None);
-    CHECK(ex::PostedMenuResult(3958124314u) == ex::MenuResult::Confirm);
-    CHECK(ex::PostedMenuResult(3168673696u) == ex::MenuResult::Back);
-    CHECK(ex::PostedMenuResult(1820361693u) == ex::MenuResult::Confirm);
+    constexpr uint16_t up = 1, down = 2, right = 8, left = 4, a = 0x1000, b = 0x2000;
+    CHECK(ex::MenuFor(s) == ex::Menu::None);
     CHECK(ex::IsGroundStep(0) && ex::IsGroundStep(3) && ex::IsGroundStep(8));
     CHECK(!ex::IsGroundStep(1) && !ex::IsGroundStep(2) && !ex::IsGroundStep(9) &&
           !ex::IsGroundStep(10) && !ex::IsGroundStep(11));
-    poll(5300, 0);
-    CHECK(!take(5551).menuActive);
-    poll(5560, 0);
-    poll(5610, up);
-    CHECK(!take(5610).menuActive);
-
-    s.timestampMs = 6000;
-    s.inGameplay = s.playerAlive = s.paused = true;
-    s.inputLocked = true;
-    s.inMenu = false;
-    CHECK(ex::MenuFor(s) == ex::Menu::Pause);
-    // Parse real report layouts. Full travel, diagonals, reversal and a
-    // long hold must still reach the game without producing a menu pulse.
-    auto report = [&](uint64_t now, bool bluetooth, uint8_t lx, uint8_t ly, uint8_t buttons) {
-        uint8_t bytes[78]{};
-        const int shift = bluetooth ? 1 : 0;
-        bytes[0] = bluetooth ? 0x31 : 0x01;
-        bytes[1+shift] = lx; bytes[2+shift] = ly;
-        bytes[3+shift] = ly; bytes[4+shift] = lx;
-        bytes[8+shift] = buttons;
-        BridgedXInputGamepad state{};
-        const bool ok = ParseDualSenseInputReport(bytes, bluetooth ? 78 : 64, true, 0, state, bluetooth);
-        poll(now, state.wButtons, state.sThumbLX, state.sThumbLY);
-        return ok && (!lx ? state.sThumbLX < -30000 : state.sThumbLX > 30000)
-                  && (!ly ? state.sThumbRX < -30000 : state.sThumbRX > 30000);
+    s.timestampMs = 1000;
+    s.worldEpoch = 4;
+    ex::MenuView row{10,11,1,0,0,20,3,true};
+    auto view = [&](uint64_t t, ex::MenuView state) { return input.ObserveMenu(s,state,t); };
+    auto begin = [&](uint16_t key, ex::MenuView state) {
+        input = {};
+        poll(1000,0);
+        view(1095,state);
+        poll(1100,key);
     };
-    for (const bool pause : {false, true}) {
-        for (const bool bt : {false, true}) {
-            input = {};
-            s.timestampMs = 6000;
+    auto result = [&](ex::MenuView next) {
+        CHECK(!view(1102,next));
+        CHECK(take(1103).event.type == E::None);
+        view(1110,next);
+        return take(1111).event.type;
+    };
+    for (const auto key : {up,down,right,left,a,b}) {
+        begin(key,row);
+        ex::MenuDecision decision{};
+        CHECK(!input.ObserveMenu(s,row,1101,&decision) && decision == ex::MenuDecision::Unchanged);
+        CHECK(result(row) == E::None); // redraw, inactive button or slider limit
+        begin(key,row);
+        CHECK(result({}) == E::None);
+    }
+    for (int fps : {30,60,120,240}) {
+        begin(down,row);
+        for (int frame=1; frame <= fps*4; ++frame) {
+            const uint64_t now = 1100 + frame*1000/fps;
+            CHECK(!view(now,row));
+            poll(now,down);
+            CHECK(take(now).event.type == E::None);
+        }
+        auto next = row;
+        next.row = 2; // skip disabled
+        CHECK(!view(5110,next));
+        CHECK(view(5120,next));
+        CHECK(take(5120).event.type == E::MenuNavigate);
+        CHECK(take(5121).event.type == E::None);
+    }
+    auto other = row;
+    begin(a,row);
+    ++other.depth;
+    CHECK(result(other) == E::None); // same top page, background activity only
+    begin(a,row);
+    poll(1101,a|b);
+    ++other.page;
+    CHECK(result(other) == E::None);
+    auto disabled = row;
+    disabled.enabled = false;
+    begin(a,disabled);
+    CHECK(result(other) == E::None);
+    begin(a,row);
+    CHECK(!view(1101,other) && !view(1102,row) && !view(1110,row));
+    CHECK(take(1112).event.type == E::None);
+    other = row;
+    other.row = 4;
+    begin(up,row);
+    CHECK(result(other) == E::MenuNavigate); // wrap-around
+    begin(up,row);
+    poll(1101,0);
+    CHECK(result(other) == E::None); // released before unrelated refresh
+    begin(up,row);
+    other.list++;
+    CHECK(result(other) == E::None);
+    begin(up,row);
+    other = row;
+    other.row = 1;
+    other.enabled = false;
+    CHECK(result(other) == E::None);
+    other = row;
+    ++other.value;
+    begin(right,row);
+    CHECK(result(other) == E::MenuNavigate);
+    begin(left,row);
+    CHECK(result(other) == E::None); // wrong direction
+    begin(right,row);
+    CHECK(!view(1102,other) && !view(1103,row) && !view(1111,row)); // reverted
+    CHECK(take(1111).event.type == E::None);
+    for (int k=0;k<6;++k) {
+        auto invalid = other;
+        if (k == 0) invalid.enabled = false;
+        if (k == 1) ++invalid.option;
+        if (k == 2) ++invalid.tab;
+        if (k == 3) ++invalid.list;
+        if (k == 4) ++invalid.row;
+        if (k == 5) ++invalid.page;
+        begin(right,row);
+        CHECK(result(invalid) == E::None);
+    }
+    begin(a,row);
+    other = row;
+    ++other.page;
+    ++other.depth;
+    CHECK(result(other) == E::MenuConfirm);
+    begin(b,other);
+    CHECK(result(row) == E::MenuBack);
+    begin(right,row);
+    ++s.playerGeneration;
+    CHECK(result(other) == E::None);
+    begin(a,row);
+    ++s.worldEpoch;
+    CHECK(result(other) == E::None);
+    begin(b,other);
+    s.inLoading = true;
+    CHECK(result(row) == E::None);
+    s.inLoading = false;
+    for (const bool pause : {false,true}) {
+        for (const bool bt : {false,true}) {
             s.inGameplay = s.playerAlive = s.paused = s.inputLocked = pause;
             s.inMenu = !pause;
-            bool silent = true, axesValid = true;
-            for (uint64_t ms = 0; ms <= 2000; ms += 10) {
-                s.timestampMs = 6000 + ms;
-                axesValid &= report(s.timestampMs, bt, ms < 900 ? 0 : 255, ms < 1400 ? 255 : 0, 8);
-                silent &= take(s.timestampMs).event.type == E::None;
+            input = {};
+            for (int i=0;i<4;++i) {
+                uint8_t bytes[78]{};
+                const int shift = bt ? 1 : 0;
+                bytes[0] = bt ? 0x31 : 0x01;
+                bytes[1+shift] = 128;
+                bytes[2+shift] = i < 2 ? 128 : 0;
+                bytes[8+shift] = 8;
+                BridgedXInputGamepad pad{};
+                CHECK(ParseDualSenseInputReport(bytes,bt ? 78 : 64,true,0,pad,bt));
+                const auto now = 1000 + 50*i;
+                view(now,i == 3 ? other : row);
+                poll(now,pad.wButtons,pad.sThumbLX,pad.sThumbLY);
+                if (i==2) CHECK(pad.sThumbLY > 30000);
             }
-            CHECK(axesValid && silent);
-            CHECK(report(8100, bt, 255, 0, 0));
-            CHECK(take(8100).event.type == E::None);
-            CHECK(input.MenuChanged(s, ex::MenuResult::Row, 8101));
-            CHECK(take(8101).event.type == E::MenuNavigate);
-            report(8110, bt, 255, 0, 8);
-            report(8200, bt, 255, 0, 0x28);
-            CHECK(take(8200).event.type == E::None);
-            CHECK(input.MenuChanged(s, ex::MenuResult::Confirm, 8201));
-            CHECK(take(8202).event.type == E::MenuConfirm);
-            report(8210, bt, 0, 255, 8);
-            report(8310, bt, 0, 255, 0x48);
-            CHECK(take(8310).event.type == E::None);
-            CHECK(input.MenuChanged(s, ex::MenuResult::Back, 8311));
-            CHECK(take(8312).event.type == E::MenuBack);
-
-            // No pulse without an actual index transition. A held stick can
-            // follow multiple real rows but cannot repeat against a boundary.
-            auto change = [&](uint64_t now) {
-                input.MenuChanged(s, ex::MenuResult::Row, now);
-                return take(now).event;
-            };
-            report(8350, bt, 128, 128, 8);
-            CHECK(change(8500).type == E::None);
-            report(8510, bt, 128, 110, 8); // drift
-            CHECK(change(8515).type == E::None);
-            report(8550, bt, 0, 128, 8);
-            CHECK(change(8552).type == E::None);
-            report(8600, bt, 128, 0, 8);
-            CHECK(take(8600).event.type == E::None);
-            const auto row = change(8605);
-            CHECK(row.type == E::MenuNavigate && row.param2 == 1);
-            CHECK(change(8615).type == E::None);
-            for (uint64_t at = 8620; at < 9620; at += 20) {
-                report(at, bt, 128, 0, 8);
-                CHECK(take(at).event.type == E::None);
-            }
-            CHECK(change(9620).type == E::MenuNavigate);
-            CHECK(change(9700).type == E::None); // stale intent
-            report(9710, bt, 128, 255, 8);
-            CHECK(change(9715).type == E::MenuNavigate);
-            report(9800, bt, 128, 255, 0); // d-pad and stick together
-            input.MenuChanged(s, ex::MenuResult::Row, 9802);
-            const auto dpad = take(9803).event;
-            CHECK(dpad.type == E::MenuNavigate && dpad.param2 == 0);
-            CHECK(change(9810).type == E::None);
-            report(9920, bt, 128, 255, 0x28);
-            CHECK(!input.MenuChanged(s, ex::MenuResult::Row, 9921));
-            CHECK(input.MenuChanged(s, ex::MenuResult::Confirm, 9922));
-            CHECK(take(9922).event.type == E::MenuConfirm);
-            report(9930, bt, 128, 255, 8);
-            CHECK(change(9940).type == E::None);
-            s.inLoading = true;
-            CHECK(change(9950).type == E::None);
-            s.inLoading = false;
+            CHECK(take(1151).event.type == E::None); // page changed under a held stick
+            input = {};
+            poll(1000,0);
+            view(1098,row);
+            poll(1100,0,0,23000);
+            auto next = row;
+            next.row = 2;
+            view(1101,next);
+            view(1110,next);
+            const auto change = take(1111);
+            CHECK(change.menuActive && change.event.type == E::MenuNavigate && change.event.param2 == 1);
         }
     }
-    input = {};
-    s.timestampMs = 6000;
-    poll(6000, 0);
-    poll(6200, 0);
-    poll(6400, a);
-    CHECK(input.MenuChanged(s, ex::MenuResult::Confirm, 6400));
-    CHECK(take(6491).event.type == E::None); // Never replay delayed feedback.
-    poll(6500, 0);
-    poll(6600, b);
-    s.inLoading = true;
-    input.Sample(s, 0, nullptr);
-    const auto enteringLoad = take(6601);
-    CHECK(!enteringLoad.menuActive && enteringLoad.event.type == E::None);
-    s.inLoading = false;
-    s.inCinematic = true;
-    CHECK(ex::MenuFor(s) == ex::Menu::Pause);
+    begin(b,row);
     s.paused = false;
-    CHECK(ex::MenuFor(s) == ex::Menu::None);
-    s.inCinematic = false;
-    CHECK(ex::MenuFor(s) == ex::Menu::None);
-    s.inputLocked = false;
-    poll(6700, 0);
-    poll(6800, up);
-    CHECK(!take(6800).menuActive); // A stale gameplay view is never a pause menu.
-
-    s.timestampMs = 7000;
-    s.paused = true;
-    source = Source::Native;
-    poll(7000, 0);
-    poll(7100, a);
-    CHECK(!take(7100).menuActive);
-    nativeAssigned = true;
-    poll(7110, 0);
-    poll(7210, b);
-    CHECK(input.MenuChanged(s, ex::MenuResult::Back, 7210));
-    CHECK(take(7210).event.type == E::MenuBack);
-    poll(7220, 0);
-    poll(7380, up);
-    CHECK(input.MenuChanged(s, ex::MenuResult::Row, 7381));
+    s.timestampMs = 1110;
     ++s.playerGeneration;
-    CHECK(take(7382).event.type == E::None);
-    poll(7390, 0);
-    poll(7490, a);
+    auto resumed = take(1111);
+    CHECK(!resumed.menuActive && resumed.event.type == E::MenuBack && resumed.event.intParam == 1);
+    CHECK(take(1112).event.type == E::None);
+    s.paused = true;
+    s.timestampMs = 1000;
+    begin(a,row);
+    s.paused = false;
+    s.timestampMs = 1110;
+    ++s.worldEpoch;
+    CHECK(take(1111).event.type == E::None);
+    s.paused = true;
+    s.timestampMs = 1000;
+    source = Source::Native;
+    nativeAssigned = false;
+    begin(a,row);
+    CHECK(result(other) == E::None);
+    nativeAssigned = true;
+    begin(a,row);
     source = Source::Missing;
-    CHECK(take(7490).event.type == E::None);
-
+    CHECK(result(other) == E::None);
+    s.inputLocked = false;
     s.paused = false;
     nativeAssigned = false;
     source = Source::Bridge;
-    auto walk = [&](uint64_t start, float rate, unsigned dt, uint8_t physics) {
+    int pawn = 0;
+    auto walk = [&](uint64_t start, float rate, unsigned dt, uint8_t physics, bool contacts = true) {
         input = {};
         unsigned count = 0;
-        uint64_t lastStep = 0;
+        unsigned nextContact = 500;
         for (unsigned ms = 0; ms <= 10000; ms += dt) {
             const auto now = start + ms;
             s.timestampMs = now;
             poll(now, 0);
             hooks::capture::Position pos{ms * rate * 0.001f, 0, 0};
             input.Sample(s, physics, &pos);
+            const bool notified = contacts && ms >= nextContact;
+            if (notified) {
+                input.PlayerEffect(&pawn, &pawn, now);
+                nextContact += 500;
+            }
             const auto step = take(now);
             if (step.event.type == E::None) continue;
+            CHECK(notified && step.event.param2 == 1.f);
             CHECK(!step.menuActive && step.event.type == E::Footstep && step.event.timestampMs == now);
             CHECK(step.event.intParam == static_cast<int>(count % 2));
             CHECK(step.event.param1 > 0 && step.event.param1 <= 1);
             if (rate <= 340) CHECK(step.event.param1 >= 0.28f && step.event.param1 <= 0.78f);
             if (rate >= 600) CHECK(step.event.param1 >= 0.85f);
-            CHECK(!lastStep || now - lastStep >= (rate <= 340 ? 646u : 426u));
             CHECK(take(now).event.type == E::None);
-            lastStep = now;
             ++count;
         }
         return count;
     };
-    const int slow = static_cast<int>(walk(8000, 160, 10, 1));
-    const int lowFps = static_cast<int>(walk(13000, 160, 50, 1));
-    const auto normal = walk(18000, 240, 10, 1);
-    const auto brisk = walk(18000, 410, 20, 1);
-    const auto run = walk(18000, 600, 10, 1);
-    std::printf("  10s at 160/240/410/600 UU/s: %d/%u/%u/%u steps\n", slow, normal, brisk, run);
-    CHECK(slow >= 12 && slow <= 14 && std::abs(lowFps - slow) <= 1);
-    CHECK(normal >= 14 && normal <= 16 && normal < brisk && brisk < run);
-    CHECK(run >= 21 && run <= 24);
-    for (const unsigned dt : {16u, 33u, 50u}) {
-        CHECK(std::abs(static_cast<int>(walk(18000, 240, dt, 1)) - static_cast<int>(normal)) <= 1);
-        CHECK(std::abs(static_cast<int>(walk(18000, 900, dt, 1)) - static_cast<int>(run)) <= 2);
+    // Same number of ground notifications at every speed. Motion alone
+    // stays silent even if no player effect ever arrives.
+    for (const unsigned dt : {10u, 16u, 33u, 50u}) {
+        for (const float speed : {160.f,240.f,410.f,600.f,900.f}) {
+            CHECK(walk(8000,speed,dt,1,false) == 0);
+            CHECK(walk(8000,speed,dt,1) == (10000u/dt*dt)/500u);
+        }
     }
     CHECK(walk(23000, 0, 10, 1) == 0);
     CHECK(walk(28000, 5, 20, 1) == 0);
@@ -286,20 +252,17 @@ void TestExploration() {
         const hooks::capture::Position pos{x, 0, 0};
         steps.Sample(s, 1, &pos);
     };
-    // Repeated stop-start movements cannot bypass the walking cadence.
+    // Repeated stop-start movements alone never create contacts.
     float x = 0;
-    uint64_t last = 0;
+    bool silent = true;
     for (unsigned ms = 0; ms <= 5000; ms += 10) {
         const bool moving = ms % 560 < 410;
         if (moving) x += 2.4f;
         ground(60000 + ms, x);
-        if (steps.Take(s.timestampMs).type == E::None) continue;
-        CHECK(moving && (!last || s.timestampMs - last >= 646));
-        last = s.timestampMs;
+        silent &= steps.Take(s.timestampMs).type == E::None;
     }
-    CHECK(last != 0);
-    // A short nudge doesn't produce a step. Keep a real pending step for
-    // the transition checks below, even with the slower initial cadence.
+    CHECK(silent);
+    // Keep actual contacts pending across the transition checks below.
     steps = {};
     ground(65000, 0);
     ground(65050, 30);
@@ -308,18 +271,21 @@ void TestExploration() {
     CHECK(steps.Take(65200).type == E::None);
     ground(65260, 156);
     ground(65300, 180);
+    steps.PlayerEffect(65300);
     auto pending = steps;
     CHECK(pending.Take(65300).type == E::Footstep);
     ++s.playerGeneration;
     ground(65320, 160);
     CHECK(steps.Take(65320).type == E::None);
     ground(65420, 210);
+    steps.PlayerEffect(65420);
     ground(65800, 260);
     CHECK(steps.Take(65800).type == E::None);
     ground(65900, 320);
     ground(66000, 380);
     ground(66100, 440);
     ground(66120, 452);
+    steps.PlayerEffect(66120);
     pending = steps;
     CHECK(pending.Take(66120).type == E::Footstep);
     s.paused = true;
@@ -331,7 +297,7 @@ void TestStepSync() {
     using namespace bsi_ds;
     using E = GameEventType;
     using Source = hooks::PadSource;
-    g_currentSuite = "Player step effects, duplicate rejection and fallback";
+    g_currentSuite = "Player step effects, duplicate rejection and silent gaps";
     std::printf("[SUITE] %s\n", g_currentSuite.c_str());
     GameStateSnapshot s{};
     s.inGameplay = s.playerAlive = true;
@@ -344,12 +310,12 @@ void TestStepSync() {
         pad.Observe(0, true, now, 0, 0, 0, Source::Bridge);
         in.Poll(s, pad, false);
         const hooks::capture::Position pos{x, 0, 0};
-        in.Sample(s, physics, &pos, true);
+        in.Sample(s, physics, &pos);
     };
     auto take = [&](uint64_t now) { return in.Take(s, Source::Bridge, false, now).event; };
     auto effect = [&](uint64_t now) { in.PlayerEffect(&player, &player, now); };
 
-    // Irregular effects, including a cadence faster than the displacement estimator.
+    // Irregular real contacts determine cadence independently of speed.
     // Extra calls for another pawn and duplicate dispatches must stay silent.
     constexpr unsigned cues[] = {210, 740, 1230, 1910, 2260, 2600, 2840, 3050, 3360, 3610, 3830};
     for (const auto rate : {240.f, 600.f}) {
@@ -373,12 +339,15 @@ void TestStepSync() {
             clean &= take(now + 6).type == E::None;
         }
         CHECK(clean && k == std::size(cues));
-        // After a real gap, fall back once, then immediately follow a new effect.
-        for (unsigned ms = 4760; ms <= 5090; ms += 10) sample(1000 + ms, ms * rate * .001f);
-        auto fallback = take(6090);
-        CHECK(fallback.type == E::Footstep && fallback.param2 == 0 && fallback.timestampMs == 6090);
-        effect(6095); // Already dispatched, no second tap.
-        CHECK(take(6095).type == E::None);
+        // The old 1250 ms fallback must neither tap nor swallow the next contact.
+        for (unsigned ms = 4760; ms <= 5090; ms += 10) {
+            sample(1000 + ms, ms * rate * .001f);
+            CHECK(take(1000 + ms).type == E::None);
+        }
+        effect(6095);
+        const auto contact = take(6095);
+        CHECK(contact.type == E::Footstep && contact.timestampMs == 6095 && contact.param2 == 1);
+        CHECK(contact.intParam == static_cast<int>(k % 2));
         for (unsigned ms = 5100; ms <= 5300; ms += 10) sample(1000 + ms, ms * rate * .001f);
         effect(6305);
         const auto resumed = take(6306);
@@ -421,22 +390,18 @@ void TestStepSync() {
     sample(7460, 48);
     effect(7461);
     CHECK(in.Take(s, Source::Missing, false, 7462).event.type == E::None);
-    // No notifications at all: first estimate waits for the initial cue.
-    // If the real one arrives before delivery it replaces the pending estimate.
+    // Cross the old startup threshold without consuming the first side.
     bool quiet = true;
     for (int i = 0; i <= 53; ++i) {
         sample(8000 + i * 10, i * 6.f);
-        if (i < 53) quiet &= take(8000 + i * 10).type == E::None;
+        quiet &= take(8000 + i * 10).type == E::None;
     }
-    auto copy = in;
-    const auto estimate = copy.Take(s, Source::Bridge, false, 8530).event;
-    CHECK(quiet && estimate.type == E::Footstep && estimate.param2 == 0);
+    CHECK(quiet);
     effect(8532);
-    const auto replaced = take(8534);
-    CHECK(replaced.type == E::Footstep && replaced.param2 == 1 && replaced.timestampMs == 8532);
-    CHECK(replaced.intParam == estimate.intParam && take(8535).type == E::None);
+    const auto first = take(8534);
+    CHECK(first.type == E::Footstep && first.param2 == 1 && first.timestampMs == 8532);
+    CHECK(first.intParam == 0 && take(8535).type == E::None);
     in = {};
-    s.stationaryVelocity = true;
     bool carried = true;
     for (int i = 0; i <= 100; ++i) {
         sample(9000 + i*10, i*5.f);

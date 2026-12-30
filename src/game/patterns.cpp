@@ -1,5 +1,6 @@
 #include "game/patterns.h"
 #include "common/logger.h"
+#include "common/feedback_clock.h"
 
 #include <windows.h>
 
@@ -8,12 +9,29 @@
 #include "hde/hde32.h"
 
 namespace bsi_ds::patterns {
+#if defined(BSI_NAME_FIXTURE)
+// Compiled solely into the offline test executable. Never alter the host
+// fingerprint or supply a game image, executable target or hooked function.
+static const uint8_t* const* testNames = nullptr;
+static int32_t testNameCount = 0;
+void SetTestNames(const uint8_t* const* entries, int32_t count) {
+    testNames = entries;
+    testNameCount = count;
+}
+#endif
 namespace {
 
 HostFingerprint g_fp{};
 bool g_verified = false;
 
 bool ReadGNames(const uint8_t* const** dataOut, int32_t* numOut) {
+#if defined(BSI_NAME_FIXTURE)
+    if (testNames) {
+        if (dataOut) *dataOut = testNames;
+        if (numOut) *numOut = testNameCount;
+        return testNameCount > 0;
+    }
+#endif
     const uint8_t* p = RvaToPtr(kGNamesDataRva, 12);
     if (!p) return false;
     const uint8_t* const* data = *reinterpret_cast<const uint8_t* const* const*>(p);
@@ -205,18 +223,23 @@ int32_t FNameFindSeh(const uint8_t* const* data, int32_t num, const char* text,
     return first;
 }
 
-bool FindInputNames(int32_t& move, int32_t& look, int32_t& cursor) {
+bool FindInputNames(int32_t& move, int32_t& look, int32_t& cursor, uint64_t until) {
     const uint8_t* const* data = nullptr;
     int32_t num = 0;
     if (!ReadGNames(&data, &num) || num <= 0) return false;
-    if (cursor < 0 || cursor >= num) cursor = 0;
+    if (cursor < 0 || cursor > num) cursor = 0;
+    if (cursor == num) return true;
     const int32_t end = std::min(num, cursor + 1024);
     if (!IsMemoryReadable(data + cursor, static_cast<size_t>(end - cursor)*sizeof(void*))) return false;
-    int32_t other = -1;
-    const auto first = FNameFindSeh(data, end, "IsMoveInputIgnored", "IsLookInputIgnored", &other, cursor);
-    cursor = end;
-    if (first > 0) move = first;
-    if (other > 0) look = other;
+    while (cursor < end && FeedbackNowUs() < until) {
+        int32_t other = -1;
+        const int32_t next = std::min(end,cursor+64);
+        const auto first = FNameFindSeh(data,next,"IsMoveInputIgnored","IsLookInputIgnored",&other,cursor);
+        cursor = next;
+        if (first > 0) move = first;
+        if (other > 0) look = other;
+        if (move > 0 && look > 0) return true;
+    }
     return cursor == num || (move > 0 && look > 0);
 }
 

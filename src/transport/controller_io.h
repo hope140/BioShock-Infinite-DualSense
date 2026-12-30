@@ -14,7 +14,8 @@ namespace bsi_ds {
 // which an incremental frame was computed, not just connected/disconnected state.
 struct IoStatus {
     BackendCapabilities caps{};
-    uint64_t epoch = 1;
+    uint64_t epoch = 1; // command fence, includes pause/reset
+    uint64_t route = 1; // actual endpoint or connection change only
     uint64_t heartbeatMs = 0;
     uint64_t lastPulseMs = 0;
     uint32_t failedWrites = 0;
@@ -45,6 +46,8 @@ public:
     IoStatus Snapshot() const;
     void UpdateConfig(const ModConfig& cfg);
     bool Submit(const ControllerOutputFrame& frame, uint64_t epoch);
+    // Game only. The editor has an independent preview timeout.
+    void RenewControl(uint64_t epoch, uint64_t now);
     // Reset has priority over pending output. Only explicit UI operations wait for it.
     bool Reset(bool wait = false);
     void Shutdown(bool reset = true);
@@ -66,6 +69,7 @@ private:
     LatencyWindow queueLatency_, writeLatency_, eventLatency_;
     std::chrono::steady_clock::time_point enqueuedAt_{};
     ControllerOutputFrame pending_{};
+    uint64_t controlUntil_ = 0;
     uint64_t pendingSince_ = 0;
     uint64_t pulseSince_ = 0;
     uint64_t resetRequested_ = 0;

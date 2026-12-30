@@ -30,6 +30,8 @@ struct PropertyRequest {
     const char* type;
     uint32_t* offset;
     uint32_t* bit = nullptr;
+    const void** metadata = nullptr;
+    bool allowZero = false; // First field of an inline UScriptStruct only.
 };
 // Bit 0 / bit 1 report which offsets were resolved. Invalid outputs stay untouched.
 unsigned FindPair(const void* obj, PropertyRequest first, PropertyRequest second);
@@ -40,6 +42,11 @@ struct LookupBudget {
     uint64_t until = FeedbackNowUs() + 240;
     unsigned remaining = 64;
     bool Available() const { return remaining && FeedbackNowUs() < until; }
+    bool Take() {
+        if (!Available()) return false;
+        --remaining;
+        return true;
+    }
 };
 
 class PropertyScan {
@@ -49,7 +56,9 @@ class PropertyScan {
     unsigned depth_ = 0, walked_ = 0, requested_ = 0, resolved_ = 0, preferred_ = 0;
     unsigned priority_[8]{};
     uint32_t offsets_[8]{}, bits_[8]{};
+    const void* metadata_[8]{};
     int child_ = -1, next_ = -1, super_ = -1;
+    int childCursor_ = 0, superCursor_ = 0;
     unsigned failures_ = 0;
     uint64_t retry_ = 0;
     bool complete_ = false;
@@ -58,7 +67,7 @@ class PropertyScan {
 public:
     // Stable request order per class. A null offset disables an optional slot.
     unsigned Advance(const void* obj, const void* type, uint64_t now, LookupBudget& budget,
-                     std::initializer_list<PropertyRequest> fields);
+                     std::initializer_list<PropertyRequest> fields, bool inlineStruct = false);
 };
 bool FindBoolPropertyBit(const void* obj, const char* propName, uint32_t* outByteOff, uint32_t* outMask);
 bool FindPropertyOffset(const void* obj, const char* propName, const char* expectClass, uint32_t* outByteOff);

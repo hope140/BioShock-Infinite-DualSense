@@ -1,4 +1,5 @@
 #include "transport/dualsense_audio_haptics.h"
+#include <bit>
 #include "common/feedback_clock.h"
 
 #include "common/logger.h"
@@ -272,15 +273,23 @@ void DualSenseHapticSynth::Reset() {
     haasIdx_ = 0;
     combatEnvL_ = combatEnvR_ = 0.0f;
     contEnvL_ = contEnvR_ = 0.0f;
-    contRmsSq_ = 0.0f;
+    leftBed_ = rightBed_ = {};
+    speedChange_ = brakeChange_ = loadChange_ = chargeChange_ = {};
+    activeVoices_ = 0;
+    delayDrain_ = 0;
+    lowHealthSince_ = 0;
     dcPrevInL_ = dcPrevOutL_ = 0.0f;
     dcPrevInR_ = dcPrevOutR_ = 0.0f;
     softFadeActive_ = false;
     softFadeGain_ = 1.0f;
+    controlLease_ = 0;
     skylineActive_ = false;
     skylineSpeedNorm_ = 0.0f;
     skylineBrakeNorm_ = 0.0f;
     skylinePhase1_ = skylinePhase2_ = skylineClickTimer_ = 0.0f;
+    railTurn_ = railSlope_ = railElectric_ = railPan_ = 0;
+    skylineDistance_ = travelSpeed_ = 0;
+    jointIndex_ = 0;
     skylineGain_ = 0.0f;
     skylineEnvGain_ = 0.0f;
     vigorHoldActive_ = false;
@@ -393,6 +402,9 @@ void DualSenseHapticSynth::AddVoice(const HapticSynthVoice& voice) {
             bestSlot = i;
         }
     }
+    // A quiet heel, heartbeat or ammo detail cannot evict a critical impact.
+    if (voices_[bestSlot].active && uint8_t(voice.bus) < lowestBus) return;
+    activeVoices_ |= 1u << bestSlot;
     voices_[bestSlot] = voice;
     voices_[bestSlot].active = true;
     voices_[bestSlot].elapsedSec = 0.0f;
@@ -408,15 +420,13 @@ void DualSenseHapticSynth::AddVoice(const HapticSynthVoice& voice) {
 }
 
 int DualSenseHapticSynth::ActiveVoiceCount() const {
-    int n = 0;
-    for (const auto& v : voices_) {
-        if (v.active) ++n;
-    }
-    return n;
+    return std::popcount(activeVoices_);
 }
 
 void DualSenseHapticSynth::TriggerEvent(const GameEvent& ev, float s) {
-    const float gain = std::clamp(s, 0.0f, 1.5f);
+    if (ev.type != GameEventType::AmbientStop &&
+        (!std::isfinite(ev.param1) || !std::isfinite(ev.param2) || !std::isfinite(ev.param3))) return;
+    const float gain = std::isfinite(s) ? std::clamp(s,0.f,1.5f) : 0.f;
     if (ev.type == GameEventType::AmbientStop ||
         (ev.type == GameEventType::VanillaRumbleAmbient &&
          (gain <= 0 || (ev.param1 <= 0 && ev.param2 <= 0)))) {
@@ -425,6 +435,12 @@ void DualSenseHapticSynth::TriggerEvent(const GameEvent& ev, float s) {
     }
 
     if (gain > 0.001f) StartFreshLayer();
+    if (gain > .01f && HasDiscretePulse(ev.type) && EventRank(ev.type) >= 2 &&
+        ev.type != GameEventType::Interaction && !IsNavigation(ev.type)) {
+        // A motor copy already sent to WASAPI cannot be unplayed. Release
+        // its remaining envelope, never the independent world or foot buses.
+        immersive_.SetAmbient(0,0);
+    }
     if (ev.type == GameEventType::WeaponFired || ev.type == GameEventType::WeaponDryFire ||
         ev.type == GameEventType::ReloadStart || ev.type == GameEventType::ReloadAmmoInsert ||
         ev.type == GameEventType::ReloadEnd) {
@@ -492,7 +508,9 @@ void DualSenseHapticSynth::TriggerEvent(const GameEvent& ev, float s) {
             ping.durationSec = 0.024f;
             ping.attackSec = 0.001f;
             ping.decayExp = 6.5f;
-            ping.stage2DelaySec = 0.004f;
+            // Separate the magazine ring from the firing pin and the later
+            // slide return. Its onset follows the length of this gun's snap.
+            ping.stage2DelaySec = std::clamp(clickDur+.005f,.012f,.022f);
             ping.stage2DurationSec = 0.018f;
             ping.stage2FreqStartHz = 310.0f + 38.0f * lowT;
             ping.stage2FreqEndHz = 270.0f + 22.0f * lowT;
@@ -1102,6 +1120,15 @@ void DualSenseHapticSynth::TriggerEvent(const GameEvent& ev, float s) {
                     v.durationSec = 0.165f + 0.110f * dmg;
                     v.freqStartHz = 74.0f;
                     v.freqEndHz = 26.0f;
+                    if (ev.param3>0) {
+                        // Local pressure tail shares the injury's direction
+                        // and voice. A rear warning below takes precedence.
+                        v.stage2DelaySec=.035f;
+                        v.stage2DurationSec=.120f;
+                        v.stage2FreqStartHz=54.f;
+                        v.stage2FreqEndHz=30.f;
+                        v.stage2Amp=.34f*std::min(ev.param3,1.f);
+                    }
                     v.noiseAmp = 0.56f;
                     v.noiseCutoffHz = 250.0f;
                     break;
@@ -1281,6 +1308,31 @@ void DualSenseHapticSynth::TriggerEvent(const GameEvent& ev, float s) {
             v.noiseCutoffHz = 270.0f;
             float surfMul = 1.0f;
             switch (ev.surface) {
+                case SurfaceMaterial::Ceramic:
+                    v.clickFreqHz = 249.f;
+                    v.clickDurationSec = .012f;
+                    v.clickAmp = .48f;
+                    v.noiseAmp *= .55f;
+                    break;
+                case SurfaceMaterial::Brick:
+                    v.noiseAmp = .43f*imp;
+                    v.noiseCutoffHz = 211.f;
+                    v.freqStartHz = 85.f;
+                    v.decayExp = 4.1f;
+                    break;
+                case SurfaceMaterial::HollowMetal:
+                case SurfaceMaterial::HollowWood: {
+                    const bool metal = ev.surface == SurfaceMaterial::HollowMetal;
+                    v.clickFreqHz = metal ? 224.f : 122.f;
+                    v.clickDurationSec = .015f;
+                    v.clickAmp = metal ? .42f : .22f;
+                    v.stage2DelaySec = metal ? .008f : .014f;
+                    v.stage2DurationSec = metal ? .080f : .096f;
+                    v.stage2FreqStartHz = metal ? 151.f : 86.f;
+                    v.stage2FreqEndHz = metal ? 106.f : 49.f;
+                    v.stage2Amp = .34f;
+                    break;
+                }
                 case SurfaceMaterial::Metal:
                     v.clickFreqHz = 235.0f;
                     v.clickDurationSec = 0.022f;
@@ -1318,7 +1370,11 @@ void DualSenseHapticSynth::TriggerEvent(const GameEvent& ev, float s) {
         }
 
         case GameEventType::VanillaRumbleAmbient: {
-            if (lastGameEventMs_ != 0 &&
+            // Keep the conservative anonymous guard. A separately timed
+            // long player wave may enter the ducked bed after a shot.
+            const bool separate = ev.separateMotorMs > lastGameEventMs_+24 &&
+                                  ev.separateMotorMs <= ev.timestampMs;
+            if (lastGameEventMs_ && !separate &&
                 (ev.timestampMs <= lastGameEventMs_ || ev.timestampMs - lastGameEventMs_ < 260)) return;
             const float scale = std::min(gain, 1.0f);
             immersive_.SetAmbient(std::clamp(ev.param1, 0.0f, 1.0f) * scale,
@@ -1337,13 +1393,13 @@ void DualSenseHapticSynth::SetEnvironment(float lowLeft, float lowRight, float r
 }
 
 void DualSenseHapticSynth::UpdateContinuous(const GameStateSnapshot& st, float intensityScale, uint64_t nowMs) {
-    const float gain = std::clamp(intensityScale, 0.0f, 1.5f);
+    const float gain = std::isfinite(intensityScale) ? std::clamp(intensityScale,0.f,1.5f) : 0.f;
     // Scene values have already been gated and scaled on the worker. A
     // scripted frame can contain wind while all weapon controls are inactive.
     if (st.scene.windLeft > 0 || st.scene.windRight > 0 ||
         st.scene.impactLeft > 0 || st.scene.impactRight > 0 || st.scene.machine > 0 ||
         st.scene.cueLeft > 0 || st.scene.cueRight > 0 ||
-        st.scene.additional[0].hz > 0 || st.scene.additional[1].hz > 0) StartFreshLayer();
+        st.scene.additional[0].hz > 0 || st.scene.additional[1].hz > 0 || st.scene.additional[2].hz > 0) StartFreshLayer();
     immersive_.SetScene(gain > .01f ? st.scene : SceneTexture{});
     if (st.scene.ownsRumble) immersive_.SetAmbient(0, 0);
     const bool suspended = !st.inGameplay || st.paused || st.inMenu || st.inLoading ||
@@ -1354,20 +1410,35 @@ void DualSenseHapticSynth::UpdateContinuous(const GameStateSnapshot& st, float i
         skylineBrakeNorm_ = 0.0f;
         vigorHoldActive_ = false;
         vigorHoldGain_ = 0.0f;
+        lowHealthSince_ = 0;
         return;
     }
 
     if (st.onSkyline || st.vigorHolding || (st.health > 0 && st.health < .22f * st.maxHealth)) StartFreshLayer();
+    controlLease_ = .120f;
     SelectWeapon(st.weapon, st.weaponGeneration);
 
     // Continuous speed- & brake-modulated Sky-Line steel rail vibration
-    if (st.onSkyline && st.horizontalSpeedUu > 45.0f) {
+    travelSpeed_ = st.RailSpeed();
+    auto control = [](float v) { return std::isfinite(v) ? std::clamp(v,-1.f,1.f) : 0.f; };
+    railTurn_ = control(st.scene.railTurn);
+    railSlope_ = control(st.scene.railSlope);
+    railElectric_ = std::max(0.f,control(st.scene.railElectric));
+    const float railLoad = std::max({0.f,control(st.scene.rail),control(st.scene.railMotion)});
+    if (travelSpeed_ > 45.f) {
+        if (!skylineActive_ && !skylineEnvGain_) {
+            speedChange_.Begin();
+            skylineDistance_ = 0;
+            skylineClickTimer_ = .014f;
+            jointIndex_ = 0;
+        }
         skylineActive_ = true;
-        skylineSpeedNorm_ = std::clamp(st.horizontalSpeedUu / 900.0f, 0.15f, 1.0f);
-        skylineBrakeNorm_ = (st.skylineInputY < -0.05f) ? std::clamp(-st.skylineInputY, 0.0f, 1.0f) : 0.0f;
+        skylineSpeedNorm_ = std::clamp(travelSpeed_ / 900.0f, 0.15f, 1.0f);
+        skylineBrakeNorm_ = std::isfinite(st.skylineInputY) && st.skylineInputY < -.05f ?
+                            std::min(-st.skylineInputY,1.f) : 0;
         // Modulate the existing physical roller rather than starting a second rail.
         skylineGain_ = std::clamp((0.085f + 0.16f * skylineSpeedNorm_ + 0.07f * skylineBrakeNorm_) * gain +
-                                  0.09f * st.scene.rail, 0.0f, 0.44f);
+                                  0.09f * railLoad, 0.0f, 0.44f);
     } else {
         skylineActive_ = false;
         skylineGain_ = 0.0f;
@@ -1375,7 +1446,9 @@ void DualSenseHapticSynth::UpdateContinuous(const GameStateSnapshot& st, float i
     }
 
     // Continuous left-grip vigor hold / charge / magnetic shield texture
-    if (st.vigorHolding && st.vigorHasEnoughSalts && st.vigor != VigorCategory::None) {
+    if (st.vigorHolding && st.vigorHasEnoughSalts && st.vigor != VigorCategory::None &&
+        std::isfinite(st.vigorHoldSeconds)) {
+        if ((!vigorHoldActive_ && !vigorEnvGain_) || vigorHoldCat_ != st.vigor) chargeChange_.Begin();
         vigorHoldActive_ = true;
         vigorHoldCat_ = st.vigor;
         const float timeCharge = std::clamp(st.vigorHoldSeconds / 1.15f, 0.0f, 1.0f);
@@ -1387,9 +1460,18 @@ void DualSenseHapticSynth::UpdateContinuous(const GameStateSnapshot& st, float i
         vigorHoldGain_ = 0.0f;
     }
 
-    // Subtle low-HP double-beat heartbeat (< 22% health, every ~1150 ms)
+    speedChange_.Observe(skylineActive_ ? skylineSpeedNorm_ : 0,.085f,.52f);
+    brakeChange_.Observe(skylineActive_ ? skylineBrakeNorm_ : 0,.09f,.90f);
+    loadChange_.Observe(skylineActive_ ? railLoad+.2f*std::abs(railTurn_)+.12f*railElectric_ : 0,.045f,.65f);
+    chargeChange_.Observe(vigorHoldActive_ ? .25f+vigorHoldCharge_ : 0,.14f,.74f);
+
+    // Maintain the initial low-health warning. Back off during a long
+    // interval at low HP without suppressing new damage or shield breaks.
     const float hpFrac = (st.maxHealth > 1.0f) ? (st.health / st.maxHealth) : 1.0f;
-    if (hpFrac > 0.0f && hpFrac < 0.22f && (nowMs - lastHeartbeatMs_) >= 1150) {
+    if (!(hpFrac > 0 && hpFrac < .22f)) { lowHealthSince_ = 0; return; }
+    if (!lowHealthSince_ || nowMs < lowHealthSince_) lowHealthSince_ = nowMs;
+    const float settle = std::clamp((float(nowMs-lowHealthSince_)-3500.f)/7000.f,0.f,1.f);
+    if (nowMs >= lastHeartbeatMs_ && nowMs-lastHeartbeatMs_ >= 1150u+uint64_t(1650.f*settle)) {
         lastHeartbeatMs_ = nowMs;
         HapticSynthVoice beat{};
         beat.bus = HapticBus::Locomotion;
@@ -1403,17 +1485,41 @@ void DualSenseHapticSynth::UpdateContinuous(const GameStateSnapshot& st, float i
         beat.stage2FreqStartHz = 46.0f;
         beat.stage2FreqEndHz = 36.0f;
         beat.stage2Amp = 0.68f;
-        beat.leftGain = std::clamp(0.24f * gain, 0.0f, 0.35f);
-        beat.rightGain = std::clamp(0.18f * gain, 0.0f, 0.30f);
+        beat.leftGain = std::clamp(0.24f * gain, 0.0f, 0.35f)*(1.f-.52f*settle);
+        beat.rightGain = std::clamp(0.18f * gain, 0.0f, 0.30f)*(1.f-.52f*settle);
         AddVoice(beat);
     }
 }
 
 float DualSenseHapticSynth::Render4Ch(float* outInterleaved4Ch, size_t frameCount, float sampleRateHz) {
-    if (!outInterleaved4Ch || frameCount == 0 || sampleRateHz <= 1000.0f) return 0.0f;
+    if (!outInterleaved4Ch || !frameCount) return 0;
+    if (!std::isfinite(sampleRateHz) || sampleRateHz <= 1000 || sampleRateHz > 384000) {
+        std::fill_n(outInterleaved4Ch,4*frameCount,0.f);
+        return 0;
+    }
+    leftBed_.Configure(sampleRateHz);
+    rightBed_.Configure(sampleRateHz);
+    // Even a silent stream must acknowledge WASAPI. Skip per-sample work
+    // only after the propagation delay, filter tails and mode fades drain.
+    if (!activeVoices_ && !immersive_.Busy() && !delayDrain_ && !skylineActive_ &&
+        !vigorHoldActive_ && !skylineEnvGain_ && !vigorEnvGain_ && !softFadeActive_ &&
+        !bridgeRemaining_ && !dcPrevInL_ && !dcPrevInR_ && !dcPrevOutL_ && !dcPrevOutR_ &&
+        !combatEnvL_ && !combatEnvR_ && !contEnvL_ && !contEnvR_ &&
+        (!speakerEnabled_ || std::none_of(speakerVoices_.begin(),speakerVoices_.end(),
+                                        [](const auto& sv) { return sv.active; }))) {
+        immersive_.RestMotors(float(frameCount)/sampleRateHz);
+        leftBed_.Silence(frameCount);
+        rightBed_.Silence(frameCount);
+        lastSample_ = {};
+        std::fill_n(outInterleaved4Ch,4*frameCount,0.f);
+        return 0;
+    }
     const float dt = 1.0f / sampleRateHz;
     const float dcR = std::exp(-kTwoPi * 20.0f * dt); // 20 Hz DC blocker pole
-    const float rmsAlpha = dt / (3.0f + dt);          // 3-second anti-fatigue RMS time constant
+    const float rampStep = dt / .045f;
+    const bool motorsOnly = !activeVoices_ && !skylineActive_ && !vigorHoldActive_ &&
+        !skylineEnvGain_ && !vigorEnvGain_ && !combatEnvL_ && !combatEnvR_ &&
+        !contEnvL_ && !contEnvR_ && immersive_.MotorsOnly();
     float peak = 0.0f;
 
     for (size_t f = 0; f < frameCount; ++f) {
@@ -1437,12 +1543,14 @@ float DualSenseHapticSynth::Render4Ch(float* outInterleaved4Ch, size_t frameCoun
         float combatPeakR = 0.0f;
 
         // 1. Mix all active 8-bus polyphonic event voices
-        for (auto& v : voices_) {
-            if (!v.active) continue;
+        for (uint32_t mask = activeVoices_; mask; mask &= mask-1) {
+            const unsigned slotIndex = std::countr_zero(mask);
+            auto& v = voices_[slotIndex];
             const float endSec = std::max(v.durationSec,
                 v.stage2DurationSec > 0.0f ? (v.stage2DelaySec + v.stage2DurationSec) : 0.0f);
             if (v.elapsedSec >= endSec) {
                 v.active = false;
+                activeVoices_ &= ~(1u << slotIndex);
                 continue;
             }
 
@@ -1502,6 +1610,7 @@ float DualSenseHapticSynth::Render4Ch(float* outInterleaved4Ch, size_t frameCoun
                 v.fadeOutElapsed += dt;
                 if (v.fadeOutElapsed >= v.fadeOutSec) {
                     v.active = false;
+                    activeVoices_ &= ~(1u << slotIndex);
                     continue;
                 }
                 sig *= (1.0f - v.fadeOutElapsed / v.fadeOutSec);
@@ -1513,6 +1622,7 @@ float DualSenseHapticSynth::Render4Ch(float* outInterleaved4Ch, size_t frameCoun
             if (v.contraDelayMs > 0.1f) {
                 const size_t delaySamples = std::clamp<size_t>(
                     static_cast<size_t>(std::lround(v.contraDelayMs * 0.001f * sampleRateHz)), 1, kHaasSize - 2);
+                delayDrain_ = std::max(delayDrain_,delaySamples+1);
                 const size_t slot = (haasIdx_ + delaySamples) & kHaasMask;
                 if (v.delayLeftGrip) {
                     haasL_[slot] += sampleL;
@@ -1544,33 +1654,47 @@ float DualSenseHapticSynth::Render4Ch(float* outInterleaved4Ch, size_t frameCoun
         // 2. Mix Continuous Bus (Sky-Line + elemental VigorHold) with slew-limited attack and release
         float contL = 0.0f;
         float contR = 0.0f;
-        const float rampStep = dt / 0.045f;
+        if (delayDrain_) --delayDrain_;
+        float rail = 0, joint = 0, hold = 0;
 
+        // The WASAPI thread must release its own continuous voices if the
+        // producer stalls. The existing ramp handles the release smoothly.
+        if (controlLease_ > 0.f && (controlLease_ -= dt) <= 0.f) {
+            skylineActive_ = vigorHoldActive_ = false;
+        }
         const float targetSky = skylineActive_ ? skylineGain_ : 0.0f;
         if (skylineEnvGain_ < targetSky) skylineEnvGain_ = std::min(targetSky, skylineEnvGain_ + rampStep);
         else if (skylineEnvGain_ > targetSky) skylineEnvGain_ = std::max(targetSky, skylineEnvGain_ - rampStep);
 
         if (skylineEnvGain_ > 0.0005f) {
-            const float railFreq = 52.0f + 56.0f * skylineSpeedNorm_ + 22.0f * skylineBrakeNorm_;
+            const float railFreq = 52.0f + 56.0f * skylineSpeedNorm_ + 22.0f * skylineBrakeNorm_ - 13.f*railSlope_;
+            railPan_ += (railTurn_-railPan_)*std::min(1.f,dt*55.f);
             skylinePhase1_ += kTwoPi * railFreq * dt;
             if (skylinePhase1_ > kTwoPi) skylinePhase1_ -= kTwoPi;
-            skylinePhase2_ += kTwoPi * (railFreq * (2.13f + 0.35f * skylineBrakeNorm_)) * dt;
+            skylinePhase2_ += kTwoPi * (railFreq * (2.13f + 0.35f * skylineBrakeNorm_ + .49f*railElectric_)) * dt;
             if (skylinePhase2_ > kTwoPi) skylinePhase2_ -= kTwoPi;
 
-            skylineClickTimer_ += dt;
-            const float jointInterval = 0.34f - 0.17f * skylineSpeedNorm_;
+            // Approximate roller joints by travelled distance. Start between
+            // joints so the real attach event owns the initial contact.
+            constexpr float spacing[]{162,171,159,166,164,157,169,163};
+            if (skylineActive_) skylineDistance_ += std::min(1600.f,travelSpeed_)*dt;
+            if (skylineDistance_ >= spacing[jointIndex_]) {
+                skylineDistance_ -= spacing[jointIndex_];
+                jointIndex_ = (jointIndex_+1) % std::size(spacing);
+                skylineClickTimer_ = 0;
+            }
             float jointPulse = 0.0f;
-            if (skylineClickTimer_ >= jointInterval) skylineClickTimer_ = 0.0f;
             if (skylineClickTimer_ < 0.014f) {
                 const float jt = skylineClickTimer_ / 0.014f;
                 jointPulse = 0.55f * (1.0f - jt) * std::sin(kTwoPi * 120.0f * skylineClickTimer_);
+                skylineClickTimer_ += dt;
             }
 
-            const float railSig = (0.62f * std::sin(skylinePhase1_) +
-                                   (0.24f + 0.18f * skylineBrakeNorm_) * std::sin(skylinePhase2_) +
-                                   jointPulse) * skylineEnvGain_;
-            contL += railSig * 0.85f;
-            contR += railSig * 1.00f;
+            rail = (0.62f * audio::Carrier(skylinePhase1_) +
+                    (0.24f + 0.18f * skylineBrakeNorm_ + .09f*railElectric_) * audio::Carrier(skylinePhase2_)) * skylineEnvGain_;
+            joint = jointPulse * skylineEnvGain_;
+            contL = rail * .85f;
+            contR = rail;
         }
 
         const float targetVig = vigorHoldActive_ ? vigorHoldGain_ : 0.0f;
@@ -1636,31 +1760,17 @@ float DualSenseHapticSynth::Render4Ch(float* outInterleaved4Ch, size_t frameCoun
             }
             vigorHoldPhase_ += kTwoPi * vFreq * dt;
             if (vigorHoldPhase_ > kTwoPi) vigorHoldPhase_ -= kTwoPi;
-            float vWave = std::sin(vigorHoldPhase_);
+            float vWave = audio::Carrier(vigorHoldPhase_);
             if (vHarm > 0.0f) vWave = (1.0f - vHarm) * vWave + vHarm * std::sin(vigorHoldPhase_ * 2.0f);
             if (vModHz > 0.0f) {
                 vigorHoldModPhase_ += kTwoPi * vModHz * dt;
                 if (vigorHoldModPhase_ > kTwoPi) vigorHoldModPhase_ -= kTwoPi;
-                const float am = 1.0f - vModDepth * 0.5f * (1.0f - std::sin(vigorHoldModPhase_));
+                const float am = 1.0f - vModDepth * 0.5f * (1.0f - audio::Carrier(vigorHoldModPhase_));
                 vWave *= am;
             }
-            const float vSig = vWave * vigorEnvGain_;
-            contL += vSig;
-            contR += vSig * 0.14f;
-        }
-
-        // Keep sustained motion below short impact cues. Only the rail/hold
-        // layer is compressed, so braking and a fresh hit retain their attack.
-        const float contSq = 0.5f * (contL * contL + contR * contR);
-        contRmsSq_ += rmsAlpha * (contSq - contRmsSq_);
-        if (contRmsSq_ < 1e-8f) contRmsSq_ = 0.0f;
-        const float contRms = std::sqrt(contRmsSq_);
-        constexpr float sustainKnee = 0.052f;
-        if (contRms > sustainKnee) {
-            const float reduced = sustainKnee + 0.40f * (contRms - sustainKnee);
-            const float antiFatigue = std::max(0.50f, reduced / contRms);
-            contL *= antiFatigue;
-            contR *= antiFatigue;
+            hold = vWave * vigorEnvGain_;
+            contL += hold;
+            contR += hold * 0.14f;
         }
 
         // Update smoothed per-hand envelopes for sidechain ducking
@@ -1669,14 +1779,26 @@ float DualSenseHapticSynth::Render4Ch(float* outInterleaved4Ch, size_t frameCoun
         FollowEnv(contEnvL_, std::fabs(contL), dt, 0.010f, 0.050f);
         FollowEnv(contEnvR_, std::fabs(contR), dt, 0.010f, 0.050f);
 
-        // A shot should punch through a rail ride on the firing side only.
-        float tactileL = voiceL + contL * (1.0f - std::min(0.65f, combatEnvL_ * 1.6f));
-        float tactileR = voiceR + contR * (1.0f - std::min(0.65f, combatEnvR_ * 1.6f));
-        float menuL = 0.0f;
-        float menuR = 0.0f;
-
-        immersive_.MixSplit(dt, tactileL, tactileR, menuL, menuR,
-                            combatEnvL_, combatEnvR_, contEnvL_, contEnvR_);
+        float tactileL = voiceL, tactileR = voiceR, menuL = 0, menuR = 0;
+        audio::ImmersiveSynth::Background bed{};
+        if (motorsOnly) immersive_.MixMotors(dt,bed);
+        else immersive_.MixSplit(dt,tactileL,tactileR,menuL,menuR,
+                                 combatEnvL_,combatEnvR_,contEnvL_,contEnvR_,bed);
+        const float railChange = std::max({speedChange_.Next(dt),brakeChange_.Next(dt),loadChange_.Next(dt)});
+        const float holdChange = chargeChange_.Next(dt);
+        auto sustained = [&](audio::Sustain& meter, float input, float ambient, float motion,
+                             float roller, float element, float combat) {
+            const float gain = meter.Advance(input+ambient);
+            const float detail = 1.f-gain;
+            // Only the changing source comes forward. Do not raise the wind
+            // on a brake edge or restore a held charge on a rail joint.
+            const float rolling = (rail*(gain+detail*railChange) + joint*(gain+detail*.32f))*roller;
+            const float charged = hold*element*(gain+detail*holdChange);
+            const float duck = 1.f-std::min(.65f,combat*1.6f);
+            return (rolling+charged)*duck + ambient*gain + detail*motion;
+        };
+        tactileL += sustained(leftBed_,contL,bed.left,bed.restoreL,.85f-.32f*railPan_,1.f,combatEnvL_);
+        tactileR += sustained(rightBed_,contR,bed.right,bed.restoreR,1.f+.32f*railPan_,.14f,combatEnvR_);
 
         // 20 Hz DC blocker strictly on tactile buses (with fast clean zero-flush on silence)
         if (std::fabs(tactileL) < 1e-6f && std::fabs(dcPrevOutL_) < 5e-5f) {
@@ -1828,6 +1950,11 @@ std::string DualSenseAudioHaptics::EndpointName() const {
     return endpointName_;
 }
 
+audio::RenderReport DualSenseAudioHaptics::RenderStats() const {
+    std::lock_guard lock(synthMtx_);
+    return batchLatency_.ReadReport();
+}
+
 LatencySummary DualSenseAudioHaptics::EventToBuffer() const {
     std::lock_guard<std::mutex> lock(synthMtx_);
     return batchLatency_.Summary();
@@ -1840,10 +1967,8 @@ bool DualSenseAudioHaptics::SubmitEventsAndState(const GameStateSnapshot& st,
                                                  float lowLeft, float lowRight, float rain) {
     std::lock_guard<std::mutex> lk(synthMtx_);
     if (!cfg.enabled || !cfg.enableHaptics || !IsActive()) return false;
-    commands_[pending_].Submit(st, events, cfg, nowMs, lowLeft, lowRight, rain);
-    for (const auto& ev : events) {
-        if (audio::EventIntensity(ev.type, cfg) > 0.01f) batchLatency_.Observe(ev);
-    }
+    measureRender_.store(cfg.enableDiagnosticTrace || cfg.logLevel>=3,std::memory_order_relaxed);
+    commands_[pending_].Submit(st,events,cfg,std::max(nowMs,bsi_ds::FeedbackNowMs()),lowLeft,lowRight,rain);
     return true;
 }
 
@@ -1909,6 +2034,7 @@ void DualSenseAudioHaptics::RunStream(const DeviceBinding& binding, uint64_t gen
 
     // Prefer Windows 10/11 low-latency IAudioClient3 shared stream when supported, else fall back cleanly.
     bool lowLatency = false;
+    UINT32 enginePeriod = 0;
     bool initialized = false;
     ComPtr<IAudioClient3> client3;
     if (SUCCEEDED(client.As(&client3))) {
@@ -1917,6 +2043,7 @@ void DualSenseAudioHaptics::RunStream(const DeviceBinding& binding, uint64_t gen
             minPeriod > 0 && minPeriod <= defPeriod) {
             if (SUCCEEDED(client3->InitializeSharedAudioStream(kFlags, minPeriod, mix.get(), nullptr))) {
                 initialized = true;
+                enginePeriod=minPeriod;
                 lowLatency = (minPeriod < defPeriod);
             }
         }
@@ -1931,6 +2058,12 @@ void DualSenseAudioHaptics::RunStream(const DeviceBinding& binding, uint64_t gen
         FAILED(client->GetService(IID_PPV_ARGS(render.GetAddressOf()))) ||
         FAILED(client->GetBufferSize(&frames)) || !frames || frames > mix->nSamplesPerSec) return;
 
+    if (!enginePeriod) {
+        REFERENCE_TIME period=0;
+        if (SUCCEEDED(client->GetDevicePeriod(&period,nullptr)) && period>0 && period<=1000000)
+            enginePeriod=UINT32((period*mix->nSamplesPerSec+9999999)/10000000);
+    }
+    audio::RenderAhead ahead(frames,enginePeriod,mix->nSamplesPerSec);
     BYTE* data = nullptr;
     if (FAILED(render->GetBuffer(frames, &data)) || !data ||
         FAILED(render->ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT))) return;
@@ -1955,14 +2088,17 @@ void DualSenseAudioHaptics::RunStream(const DeviceBinding& binding, uint64_t gen
     DualSenseHapticSynth synth;
     synth.Reset();
     std::vector<GameEvent> scratch;
-    scratch.reserve(GameEventQueue::kCapacity);
+    scratch.reserve(GameEventQueue::kCapacity + 1);
     uint64_t lastVolumeCheck = bsi_ds::FeedbackNowMs();
     audio::StreamHealth health(lastVolumeCheck);
+    bool stall=false, failed=false;
 
     while (current()) {
         const DWORD w = WaitForMultipleObjects(2, waitHandles, FALSE, 100);
         uint64_t now = bsi_ds::FeedbackNowMs();
-        if (!current() || w == WAIT_FAILED || health.Stalled(now)) break;
+        if (!current()) break;
+        if (w==WAIT_FAILED) { failed=true; break; }
+        if (health.Stalled(now)) { stall=true; break; }
 
         if (now - lastVolumeCheck >= 250) {
             lastVolumeCheck = now;
@@ -1987,11 +2123,11 @@ void DualSenseAudioHaptics::RunStream(const DeviceBinding& binding, uint64_t gen
         if (w != WAIT_OBJECT_0 + 1) continue;
 
         UINT32 padding = 0;
-        if (FAILED(client->GetCurrentPadding(&padding)) || padding > frames) break;
-        if (padding == frames) continue;
-        const UINT32 available = frames - padding;
+        if (FAILED(client->GetCurrentPadding(&padding)) || padding>frames) { failed=true; break; }
+        const UINT32 available=ahead.Request(padding);
+        if (!available) continue;
         BYTE* dst = nullptr;
-        if (FAILED(render->GetBuffer(available, &dst)) || !dst) break;
+        if (FAILED(render->GetBuffer(available,&dst)) || !dst) { failed=true; break; }
         audio::AudioBatchLatency::Batch batch{};
         float peak = 0.0f;
         if (audible) {
@@ -2005,7 +2141,7 @@ void DualSenseAudioHaptics::RunStream(const DeviceBinding& binding, uint64_t gen
                 }
             }
             if (work) {
-                work->Apply(synth, scratch);
+                work->Apply(synth, scratch, bsi_ds::FeedbackNowMs(),&batch);
                 peak = synth.Render4Ch(samples.data(), available, sampleRate);
             }
         }
@@ -2028,12 +2164,35 @@ void DualSenseAudioHaptics::RunStream(const DeviceBinding& binding, uint64_t gen
         const HRESULT result = render->ReleaseBuffer(available, flags);
         now = bsi_ds::FeedbackNowMs();
         const bool wasReady = health.Ready();
-        if (!health.Commit(now, SUCCEEDED(result), audible)) break;
+        if (!health.Commit(now, SUCCEEDED(result), audible)) {
+            failed=FAILED(result);
+            stall=!failed && current();
+            break;
+        }
+        const bool measure=measureRender_.load(std::memory_order_relaxed);
+        double left=0,right=0;
+        unsigned knee=0;
+        if (measure && !flags) {
+            for (UINT32 i=0;i<available;++i) {
+                const float l=samples[4*i+2],r=samples[4*i+3];
+                left+=l*l;
+                right+=r*r;
+                if (std::max(std::abs(l),std::abs(r))>.78f) ++knee;
+            }
+        }
         if (health.Ready()) {
             {
                 std::lock_guard<std::mutex> lock(synthMtx_);
                 if (!current()) break;
                 batchLatency_.Commit(batch, now, flags == 0);
+                if (measure) {
+                    auto& q=batchLatency_.Report();
+                    ++q.blocks; q.silent+=(flags!=0); q.empty+=(padding==0);
+                    q.padding=padding; q.period=enginePeriod; q.target=ahead.Target();
+                    q.frames+=available; q.knee+=knee;
+                    q.leftPower+=left; q.rightPower+=right;
+                    if (!flags) q.peak=std::max(q.peak,peak);
+                }
                 lastReadyMs_.store(now, std::memory_order_release);
             }
             if (!wasReady) {
@@ -2046,7 +2205,13 @@ void DualSenseAudioHaptics::RunStream(const DeviceBinding& binding, uint64_t gen
         }
     }
 
-    ClearStream();
+    {
+        std::lock_guard lock(synthMtx_);
+        auto& q=batchLatency_.Report();
+        q.failures+=failed;
+        q.stalls+=stall;
+        ClearStreamLocked();
+    }
     client->Stop();
     log::Info("USB Audio HD Haptics stopped/disconnected ('%s').", endpoint.name.c_str());
 }
